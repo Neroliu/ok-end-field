@@ -1,0 +1,61 @@
+# OK-EF (ok-end-field) Headless Cloud Gaming Compose
+#
+#   docker compose up -d --build
+#   打开浏览器访问: http://localhost:5076
+#   首次使用请在页面中通过“扫码登录”或“手机号验证码登录”完成一次登录，登录态会自动持久化保存在数据卷中。
+
+services:
+  ok-ef-headless:
+    image: ghcr.io/neroliu/ok-end-field:${OKEF_IMAGE_TAG:-latest}
+    # 如需本地源码构建，取消下面两行注释并注释掉上面一行：
+    # build: .
+    # image: ok-ef-headless:local
+    container_name: ok-ef-headless
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "5076:5076"
+    environment:
+      TZ: "Asia/Shanghai"
+      OKEF_HOST: "0.0.0.0"
+      OKEF_PORT: "5076"
+      # 暴露到局域网/公网前务必修改为强随机令牌；留空则关闭鉴权
+      OKEF_ACCESS_TOKEN: "change-me"
+      OKEF_HEADLESS: "true"
+      OKEF_MUTE_AUDIO: "true"
+      OKEF_ACCOUNT_TAG: "default"
+      # 可选：覆盖云游戏入口地址（默认 https://endfield.hypergryph.com/cloud）
+      # OKEF_CLOUD_URL: "https://endfield.hypergryph.com/cloud"
+
+      # 可选：每日定时执行时间 (HH:MM)
+      # OKEF_DAILY_TIME: "04:30"
+
+      # 可选：服务器维护 / 登录过期通知（支持 webhook|feishu|dingtalk|wecom|bark|pushplus|serverchan|telegram）
+      # OKEF_NOTIFY_TYPE: "feishu"
+      # OKEF_NOTIFY_WEBHOOK: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx"
+
+      # 可选：OpenAI 兼容多模态 LLM 增强识图
+      # OKEF_LLM_VISION_ENABLED: "true"
+      # OKEF_LLM_BASE_URL: "https://api.openai.com/v1"
+      # OKEF_LLM_API_KEY: "sk-xxxx"
+      # OKEF_LLM_MODEL: "gpt-4o-mini"
+      # OKEF_LLM_FALLBACK_ENABLED: "false"
+    volumes:
+      - okef-configs:/app/configs
+      - okef-browser-profile:/app/cache/playwright_headless
+      - okef-logs:/app/logs
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5076/api/health', timeout=5).status == 200 else 1)"
+      interval: 30s
+      timeout: 10s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  okef-configs:
+  okef-browser-profile:
+  okef-logs:

@@ -1,0 +1,24 @@
+# Cross-platform / Linux headless cloud gaming dependencies for OK-EF (ok-end-field).
+# Used by Dockerfile and Linux installations alongside:
+#   pip install --no-deps ok-script==2.0.22
+#
+# Windows-only packages (pywin32, pycaw, pydirectinput, mouse, comtypes) and heavy Qt GUI packages
+# (PySide6-Essentials, PySide6-Fluent-Widgets) are intentionally excluded and bridged by
+# plugins/headless_cloud/win32_compat.py.
+
+playwright>=1.48.0
+opencv-python-headless>=4.10.0
+numpy>=2.0.0
+Pillow>=10.4.0
+onnxocr-ppocrv5==0.0.14
+openvino>=2025.0.0
+psutil>=6.0.0
+requests>=2.32.3
+websockets>=14.0
+json5>=0.10.0
+cryptography>=44.0.0
+pyappify>=1.0.13
+starlette>=0.40.0
+uvicorn>=0.32.0
+sse-starlette>=2.1.0
+typing-extensions>=4.11.0

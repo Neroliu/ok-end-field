@@ -1,0 +1,243 @@
+name: Build Docker Image
+
+# 构建 OK-EF (ok-end-field) Headless 云游戏服务端镜像 -> 启动容器冒烟测试
+# -> 容器内校验 Win32/Qt stub、OK(headless_cfg) 全量初始化与 Playwright Headless Chromium -> 推送 GHCR。
+on:
+  workflow_dispatch:
+    inputs:
+      push:
+        description: "Push image to GHCR after smoke tests pass"
+        type: boolean
+        default: true
+  push:
+    branches:
+      - master
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "docker-compose.yml"
+      - "scripts/docker-entrypoint.sh"
+      - "main_headless.py"
+      - "plugins/headless_cloud/**"
+      - "src/**"
+      - ".github/workflows/docker.yml"
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Headless Cloud Image
+    runs-on: ubuntu-latest
+    env:
+      LOCAL_TAG: ok-ef-headless:ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Init runtime nav-grid-data submodule (skip dev-only ok_templates)
+        run: |
+          git submodule update --init --depth 1 assets/nav-grid-data || git submodule update --init assets/nav-grid-data
+          if command -v git-lfs >/dev/null 2>&1; then
+            git -C assets/nav-grid-data lfs pull || true
+          fi
+
+      - name: Validate docker-compose.yml
+        run: docker compose config -q
+
+      - name: Resolve image name and publish channel
+        id: meta
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          PUBLISH_LATEST="false"
+          if [[ "$GITHUB_REF" == refs/heads/master || "$GITHUB_REF" == refs/tags/v* ]]; then
+            PUBLISH_LATEST="true"
+          fi
+          SHOULD_PUSH="true"
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.push }}" == "false" ]]; then
+            SHOULD_PUSH="false"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "publish_latest=$PUBLISH_LATEST" >> "$GITHUB_OUTPUT"
+          echo "should_push=$SHOULD_PUSH" >> "$GITHUB_OUTPUT"
+
+      - name: Generate image metadata and tags
+        id: tags
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.meta.outputs.image }}
+          tags: |
+            type=sha,format=short
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ steps.meta.outputs.publish_latest == 'true' }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: steps.meta.outputs.should_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          push: false
+          tags: |
+            ${{ steps.tags.outputs.tags }}
+            ${{ env.LOCAL_TAG }}
+          labels: ${{ steps.tags.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Show image size
+        run: docker images "${{ env.LOCAL_TAG }}" --format '{{.Repository}}:{{.Tag}}  {{.Size}}'
+
+      - name: Smoke test server container (WebUI + HTTP API)
+        run: |
+          set -euo pipefail
+          docker run -d --name okef-smoke \
+            --shm-size=1g \
+            -p 127.0.0.1:5076:5076 \
+            -e OKEF_ACCESS_TOKEN="" \
+            "${{ env.LOCAL_TAG }}"
+
+          ready=false
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5076/api/health > /dev/null 2>&1; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != "true" ]; then
+            echo "::error::Container failed health check on :5076 within 30s"
+            exit 1
+          fi
+
+          curl -fsS http://127.0.0.1:5076/ -o "$RUNNER_TEMP/index.html"
+          grep -q 'OK-EF Headless' "$RUNNER_TEMP/index.html" || {
+            echo "::error::Web Console HTML not served properly"
+            exit 1
+          }
+
+          curl -fsS http://127.0.0.1:5076/openapi.json -o "$RUNNER_TEMP/openapi.json"
+          grep -q '/api/cloudgame/login/qrcode' "$RUNNER_TEMP/openapi.json" || {
+            echo "::error::OpenAPI spec missing QR login endpoint"
+            exit 1
+          }
+
+          curl -fsS http://127.0.0.1:5076/api/tasks -o "$RUNNER_TEMP/tasks.json"
+          curl -fsS http://127.0.0.1:5076/api/tasks/DailyTask/config -o "$RUNNER_TEMP/daily_cfg.json"
+          curl -fsS http://127.0.0.1:5076/api/settings -o "$RUNNER_TEMP/settings.json"
+          curl -fsS http://127.0.0.1:5076/api/operator/list -o "$RUNNER_TEMP/ops.json"
+          python3 - "$RUNNER_TEMP/tasks.json" "$RUNNER_TEMP/daily_cfg.json" "$RUNNER_TEMP/settings.json" "$RUNNER_TEMP/ops.json" <<'PY'
+          import json, sys
+
+          tasks = json.load(open(sys.argv[1], encoding="utf-8"))["data"]
+          by_cls = {t["class_name"]: t for t in tasks}
+          assert "DailyTask" in by_cls, f"DailyTask missing from /api/tasks: {by_cls.keys()}"
+
+          daily_cfg = json.load(open(sys.argv[2], encoding="utf-8"))["data"]
+          assert daily_cfg["class_name"] == "DailyTask"
+
+          settings = json.load(open(sys.argv[3], encoding="utf-8"))["data"]
+          cloud = settings["cloud"]
+          assert cloud["headless"] is True, f"Expected headless=True, got {cloud}"
+          assert cloud["executable_path"] == "/usr/bin/chromium", f"Unexpected browser path: {cloud}"
+
+          ops = json.load(open(sys.argv[4], encoding="utf-8"))["data"]
+          assert "drag" in ops and "mouse_delta" in ops and "llm_locate_prompt" in ops
+          print("HTTP API smoke checks passed:", len(tasks), "tasks,", len(ops), "operator methods")
+          PY
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker logs okef-smoke 2>&1 | tail -n 100 || true
+
+      - name: Cleanup smoke container
+        if: always()
+        run: docker rm -f okef-smoke || true
+
+      - name: Self-check Win32/Qt shim, ok-script init, and Headless Chromium
+        run: |
+          docker run --rm -i --shm-size=1g --entrypoint python "${{ env.LOCAL_TAG }}" - <<'PY'
+          import tempfile, threading
+          from pathlib import Path
+          from plugins.headless_cloud.win32_compat import install_win32_compat
+
+          install_win32_compat()
+
+          import ok
+          from src.config import config as upstream_config
+          from src.tasks.onetime.DailyTask import DailyTask
+          print("Upstream imports OK:", ok.__name__, DailyTask.__name__, len(upstream_config["onetime_tasks"]))
+
+          from plugins.headless_cloud.runtime import HeadlessRuntime
+
+          with tempfile.TemporaryDirectory() as td:
+              rt = HeadlessRuntime(
+                  settings_path=Path(td) / "headless_cloud.json",
+                  configs_dir=Path(td) / "configs",
+                  logs_dir=Path(td) / "logs",
+              )
+              ok_inst = rt.ensure_ok_initialized()
+              daily_task, is_trig = ok_inst.get_task("DailyTask")
+              assert daily_task is not None and not is_trig, "DailyTask lookup failed"
+              assert ok_inst.headless_app is not None, "headless_app init failed"
+              print("Full OK(headless_cfg) init OK:", type(ok_inst).__name__, type(daily_task).__name__)
+              ok_inst.exit_event.set()
+
+          from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+          ev = threading.Event()
+          cap = HeadlessBrowserCaptureMethod(
+              {
+                  "url": "about:blank",
+                  "resolution": (1920, 1080),
+                  "headless": True,
+                  "mute_audio": True,
+                  "capture": "webrtc",
+                  "executable_path": "/usr/bin/chromium",
+                  "profile_root": "/tmp/pw_smoke_profile",
+                  "account_tag": "ci",
+              },
+              ev,
+          )
+          try:
+              cap.start_browser()
+              assert cap.connected(), "Headless Chromium did not connect"
+              dims = cap.evaluate_js("() => [window.innerWidth, window.innerHeight]")
+              assert dims == [1920, 1080], f"Unexpected viewport size: {dims}"
+              jpeg = cap.capture_jpeg(quality=70, width=1280)
+              assert jpeg and jpeg.startswith(b"\xff\xd8"), "CDP JPEG screenshot failed"
+              print(f"Playwright + Headless Chromium OK: viewport={dims}, jpeg_bytes={len(jpeg)}")
+          finally:
+              cap.close()
+          PY
+
+      - name: Push image to GHCR
+        if: steps.meta.outputs.should_push == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          set -euo pipefail
+          docker push --all-tags "$IMAGE"
+          echo "Pushed image to $IMAGE:"
+          echo "$TAGS"

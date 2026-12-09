@@ -1,0 +1,489 @@
+"""Reversible runtime hooks wiring the headless cloud plugin into ok-script 2.x & ok-end-field.
+
+Zero upstream files are modified. Hooks are only active when started via ``main_headless.py``
+and can be cleanly restored with ``uninstall_hooks()``.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+import time
+from typing import Any, Callable
+
+from plugins.headless_cloud import ServerMaintenanceError
+from plugins.headless_cloud.browser_interaction import EfBrowserInteraction
+from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+logger = logging.getLogger("headless_cloud.hooks")
+
+_ORIGINALS: dict[tuple[Any, str], Any] = {}
+_ACTIVE = False
+_ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
+
+
+def _patch(obj: Any, attr: str, replacement: Any) -> None:
+    key = (obj, attr)
+    if key not in _ORIGINALS:
+        _ORIGINALS[key] = getattr(obj, attr)
+    setattr(obj, attr, replacement)
+
+
+def uninstall_hooks() -> None:
+    """Restore every monkey-patched attribute to its exact original object."""
+    global _ACTIVE, _ACTIVE_CAPTURE_GETTER
+    for (obj, attr), orig in list(_ORIGINALS.items()):
+        try:
+            setattr(obj, attr, orig)
+        except Exception:
+            pass
+    _ORIGINALS.clear()
+    _ACTIVE = False
+    _ACTIVE_CAPTURE_GETTER = None
+    logger.debug("Uninstalled headless cloud runtime hooks.")
+
+
+def are_hooks_installed() -> bool:
+    return _ACTIVE
+
+
+def _get_active_capture() -> HeadlessBrowserCaptureMethod | None:
+    if _ACTIVE_CAPTURE_GETTER is not None:
+        try:
+            cap = _ACTIVE_CAPTURE_GETTER()
+            if cap is not None:
+                return cap
+        except Exception:
+            pass
+    try:
+        from ok import og
+
+        cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
+        if isinstance(cm, HeadlessBrowserCaptureMethod):
+            return cm
+    except Exception:
+        pass
+    return None
+
+
+def install_non_gui_upstream_patches() -> list[str]:
+    """Selectively install non-GUI business patches from ok-end-field's src/patches/."""
+    applied: list[str] = []
+    patch_specs = [
+        ("src.patches.pre_config_patch", "install_pre_config_patch"),
+        ("src.patches.no_frame_task_patch", "install_no_frame_task_patch"),
+        ("src.patches.ocr_text_fix_patch", "install_ocr_text_fix_patch"),
+        ("src.patches.enemy_direction_recovery_patch", "install_enemy_direction_recovery_patch"),
+        ("src.patches.timed_enemy_absence_stability_patch", "install_timed_enemy_absence_stability_patch"),
+        ("src.patches.timed_team_detection_patch", "install_timed_team_detection_patch"),
+        ("src.patches.combat_decision_trace_patch", "install_combat_decision_trace_patch"),
+        ("src.patches.position_service_patch", "install_position_service_patch"),
+    ]
+    for mod_name, fn_name in patch_specs:
+        try:
+            mod = __import__(mod_name, fromlist=[fn_name])
+            fn = getattr(mod, fn_name, None)
+            if callable(fn):
+                fn()
+                applied.append(fn_name)
+        except Exception as e:
+            logger.debug("Skipped optional upstream patch %s.%s: %s", mod_name, fn_name, e)
+    return applied
+
+
+def install_hooks(
+    *,
+    maintenance_checker: Callable[[list[Any], Any], str | None] | None = None,
+    on_maintenance: Callable[[ServerMaintenanceError], None] | None = None,
+    llm_vision_getter: Callable[[], Any] | None = None,
+    on_browser_created: Callable[[HeadlessBrowserCaptureMethod], None] | None = None,
+    capture_getter: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None,
+    browser_exit_event: Any = None,
+) -> dict[str, bool]:
+    """Install all zero-invasion runtime hooks into ok-script and ok-end-field."""
+    global _ACTIVE, _ACTIVE_CAPTURE_GETTER
+    _ACTIVE_CAPTURE_GETTER = capture_getter
+    installed: dict[str, bool] = {}
+
+    # 1. Linux process mutex, shortcut, and screenshot font guards in ok-script
+    if sys.platform != "win32":
+        try:
+            import ok.util.process as ok_process
+            from plugins.headless_cloud.win32_compat import posix_check_mutex
+
+            _patch(ok_process, "check_mutex", posix_check_mutex)
+            installed["posix_mutex"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.util.process hook: %s", e)
+            installed["posix_mutex"] = False
+
+        try:
+            import ok.util.shortcut as ok_shortcut
+
+            _patch(ok_shortcut, "create_app_shortcut", lambda *a, **kw: None)
+            installed["shortcut_noop"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.util.shortcut hook: %s", e)
+            installed["shortcut_noop"] = False
+
+        try:
+            import ok.core.screenshot as ok_screenshot
+
+            orig_find_font = getattr(ok_screenshot, "find_first_existing_file", None)
+            if callable(orig_find_font):
+                def _safe_find_first_existing_file(filenames: Any, directory: Any) -> str:
+                    found = orig_find_font(filenames, directory)
+                    return str(found) if found else ""
+
+                _patch(ok_screenshot, "find_first_existing_file", _safe_find_first_existing_file)
+                installed["screenshot_font_guard"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.core.screenshot font guard: %s", e)
+            installed["screenshot_font_guard"] = False
+
+    # 2. DeviceManager headless browser registration & EfBrowserInteraction instantiation
+    try:
+        from ok.device.DeviceManager import DeviceManager
+
+        orig_do_start = DeviceManager.do_start
+
+        def _headless_update_browser_device(self_dm: Any) -> None:
+            if not self_dm.browser_config:
+                return
+            width, height = self_dm.browser_config.get("resolution", (1920, 1080))
+            nick = self_dm.browser_config.get("nick", "云·终末地 (Headless)")
+            connected = False
+            if isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
+                connected = self_dm.capture_method.connected()
+            self_dm.device_dict["browser"] = {
+                "address": self_dm.browser_config.get("url"),
+                "imei": "browser",
+                "device": "browser",
+                "nick": nick,
+                "width": width,
+                "height": height,
+                "connected": connected,
+                "resolution": f"{width}x{height}",
+            }
+
+        def _headless_do_start(self_dm: Any, notify: bool = True) -> Any:
+            preferred = self_dm.get_preferred_device()
+            if preferred is None and "browser" in self_dm.device_dict:
+                self_dm.config["preferred"] = "browser"
+                preferred = self_dm.device_dict["browser"]
+
+            if preferred and preferred.get("device") == "browser":
+                if not isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
+                    if self_dm.capture_method is not None:
+                        try:
+                            self_dm.capture_method.close()
+                        except Exception:
+                            pass
+                    capture = HeadlessBrowserCaptureMethod(
+                        self_dm.browser_config,
+                        browser_exit_event if browser_exit_event is not None else self_dm.exit_event,
+                        global_config=self_dm.global_config,
+                    )
+                    self_dm.capture_method = capture
+                    if on_browser_created is not None:
+                        on_browser_created(capture)
+                if not isinstance(self_dm.interaction, EfBrowserInteraction):
+                    self_dm.interaction = EfBrowserInteraction(self_dm.capture_method)
+                if not self_dm.capture_method.connected():
+                    self_dm.capture_method.start_browser()
+                preferred["connected"] = self_dm.capture_method.connected()
+                if notify:
+                    try:
+                        from ok.core.events import communicate
+
+                        communicate.adb_devices.emit(True)
+                    except Exception:
+                        pass
+                return None
+            return orig_do_start(self_dm, notify=notify)
+
+        _patch(DeviceManager, "update_browser_device", _headless_update_browser_device)
+        _patch(DeviceManager, "do_start", _headless_do_start)
+        installed["device_manager"] = True
+    except Exception as e:
+        logger.debug("Skipping DeviceManager hook: %s", e)
+        installed["device_manager"] = False
+
+    # 2b. StartController.check_device_error: auto-start HeadlessBrowserCaptureMethod
+    try:
+        from ok.core.start_controller import StartController
+
+        orig_check_device_error = StartController.check_device_error
+
+        def _headless_check_device_error(self_sc: Any) -> Any:
+            from ok import og
+
+            cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
+            if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
+                cm.start_browser()
+            return orig_check_device_error(self_sc)
+
+        _patch(StartController, "check_device_error", _headless_check_device_error)
+        installed["start_controller"] = True
+    except Exception as e:
+        logger.debug("Skipping StartController hook: %s", e)
+        installed["start_controller"] = False
+
+    # 3. Endfield Mouse.py hooks: route relative mouse deltas, smooth drags, and clicks to browser
+    try:
+        import src.interaction.Mouse as ef_mouse
+
+        orig_delta = ef_mouse.active_and_send_mouse_delta
+        orig_drag = ef_mouse.smooth_drag
+        orig_down = ef_mouse.click_down
+        orig_up = ef_mouse.click_up
+        orig_run_pos = ef_mouse.run_at_window_pos
+        orig_run_win = ef_mouse.run_in_window
+
+        def _browser_mouse_delta(
+            hwnd: Any,
+            dx: int = 1,
+            dy: int = 1,
+            activate: bool = True,
+            only_activate: bool = False,
+            delay: float = 0.005,
+            steps: int = 5,
+        ) -> bool:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                if only_activate:
+                    cap.focus_game_surface()
+                    return True
+                return bool(cap.remote_mouse_delta(int(dx), int(dy), steps=int(steps), delay=float(delay)))
+            return orig_delta(hwnd, dx=dx, dy=dy, activate=activate, only_activate=only_activate, delay=delay, steps=steps)
+
+        def _browser_smooth_drag(hwnd: Any, start: tuple[int, int], end: tuple[int, int], duration: float = 0.12) -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                cap.remote_drag(
+                    float(start[0]),
+                    float(start[1]),
+                    float(end[0]),
+                    float(end[1]),
+                    duration_ms=max(30, int(duration * 1000)),
+                    steps=max(4, int(duration * 60)),
+                )
+                return
+            orig_drag(hwnd, start, end, duration=duration)
+
+        def _browser_click_down(hwnd: Any, x: int, y: int, key: str = "left") -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                button = "right" if key == "right" else ("middle" if key == "middle" else "left")
+                cap.remote_pointer("down", float(x), float(y), button=button)
+                return
+            orig_down(hwnd, x, y, key=key)
+
+        def _browser_click_up(hwnd: Any, key: str = "left") -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                button = "right" if key == "right" else ("middle" if key == "middle" else "left")
+                cap.remote_pointer("up", -1.0, -1.0, button=button)
+                return
+            orig_up(hwnd, key=key)
+
+        def _browser_run_at_window_pos(hwnd: Any, func: Any, x: int, y: int, sleep_time: float = 0.5, *args: Any, **kwargs: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                cap.remote_pointer("move", float(x), float(y))
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                res = func(*args, **kwargs)
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                return res
+            return orig_run_pos(hwnd, func, x, y, sleep_time, *args, **kwargs)
+
+        def _browser_run_in_window(hwnd: Any, func: Any, *args: Any, **kwargs: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                return func(*args, **kwargs)
+            return orig_run_win(hwnd, func, *args, **kwargs)
+
+        _patch(ef_mouse, "active_and_send_mouse_delta", _browser_mouse_delta)
+        _patch(ef_mouse, "smooth_drag", _browser_smooth_drag)
+        _patch(ef_mouse, "click_down", _browser_click_down)
+        _patch(ef_mouse, "click_up", _browser_click_up)
+        _patch(ef_mouse, "run_at_window_pos", _browser_run_at_window_pos)
+        _patch(ef_mouse, "run_in_window", _browser_run_in_window)
+        installed["ef_mouse"] = True
+    except Exception as e:
+        logger.debug("Skipping src.interaction.Mouse hook: %s", e)
+        installed["ef_mouse"] = False
+
+    # 4. Endfield login_screenshot.py hook: return current browser frame as PIL Image
+    try:
+        import src.image.login_screenshot as ef_login_shot
+
+        orig_cap_win = ef_login_shot.capture_window
+        orig_cap_scr = ef_login_shot.capture_window_by_screen
+
+        def _browser_pil_screenshot(hwnd: Any) -> Any:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                import io
+                from PIL import Image
+
+                png = cap.capture_png()
+                if png:
+                    return Image.open(io.BytesIO(png)).convert("RGB")
+                bgr = cap.capture_bgr()
+                if bgr is not None:
+                    return Image.fromarray(bgr[:, :, ::-1])
+            return orig_cap_scr(hwnd)
+
+        _patch(ef_login_shot, "capture_window", _browser_pil_screenshot)
+        _patch(ef_login_shot, "capture_window_by_screen", _browser_pil_screenshot)
+        installed["ef_login_screenshot"] = True
+    except Exception as e:
+        logger.debug("Skipping src.image.login_screenshot hook: %s", e)
+        installed["ef_login_screenshot"] = False
+
+    # 5. Endfield game_window.find_game_hwnd hook: return synthetic non-zero hwnd when browser is active
+    try:
+        import src.core.game_window as ef_gw
+
+        orig_find_hwnd = ef_gw.find_game_hwnd
+
+        def _browser_find_game_hwnd(window_config: dict[str, Any], timeout: float = 10.0, interval: float = 0.2) -> int:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                return 1
+            return orig_find_hwnd(window_config, timeout=timeout, interval=interval)
+
+        _patch(ef_gw, "find_game_hwnd", _browser_find_game_hwnd)
+        installed["ef_game_window"] = True
+    except Exception as e:
+        logger.debug("Skipping src.core.game_window hook: %s", e)
+        installed["ef_game_window"] = False
+
+    # 6. Endfield ProcessManager & GameFlowMixin.press_esc safety hooks
+    try:
+        from src.core.base_mixin.process_manager import ProcessManager
+
+        def _safe_kill_game(self_pm: Any) -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                logger.info("Headless cloud mode: ignoring native kill_game() (browser lifecycle managed by runtime).")
+                return
+
+        _patch(ProcessManager, "kill_game", _safe_kill_game)
+        _patch(ProcessManager, "kill_all_related_processes", _safe_kill_game)
+        installed["ef_process_manager"] = True
+    except Exception as e:
+        logger.debug("Skipping ProcessManager hook: %s", e)
+        installed["ef_process_manager"] = False
+
+    try:
+        from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+
+        orig_press_esc = GameFlowMixin.press_esc
+
+        def _browser_press_esc(self_gf: Any) -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                cap.remote_key("Escape", action="press", delay_ms=30)
+                return
+            orig_press_esc(self_gf)
+
+        _patch(GameFlowMixin, "press_esc", _browser_press_esc)
+        installed["ef_press_esc"] = True
+    except Exception as e:
+        logger.debug("Skipping GameFlowMixin.press_esc hook: %s", e)
+        installed["ef_press_esc"] = False
+
+    try:
+        from src.core.base_mixin.topmost_mixin import TopmostMixin
+
+        for attr in ("ensure_topmost", "restore_topmost", "set_topmost"):
+            if hasattr(TopmostMixin, attr):
+                _patch(TopmostMixin, attr, lambda self_tm, *a, **kw: False)
+        installed["ef_topmost"] = True
+    except Exception as e:
+        logger.debug("Skipping TopmostMixin hook: %s", e)
+        installed["ef_topmost"] = False
+
+    # 7. Optional rate-limited LLM Vision fallback on required FindFeature.wait_feature timeout
+    if llm_vision_getter is not None:
+        try:
+            from ok.feature.Box import Box
+            from ok.task.task import FindFeature
+
+            orig_wait_feature = _ORIGINALS.get((FindFeature, "wait_feature"), FindFeature.wait_feature)
+
+            def _llm_enhanced_wait_feature(
+                self_ff: Any,
+                feature: Any,
+                horizontal_variance: float = 0,
+                vertical_variance: float = 0,
+                threshold: float = 0,
+                time_out: float = 0,
+                pre_action: Any = None,
+                post_action: Any = None,
+                use_gray_scale: bool = False,
+                box: Any = None,
+                raise_if_not_found: bool = False,
+                canny_lower: int = 0,
+                canny_higher: int = 0,
+                settle_time: float = -1,
+                frame_processor: Any = None,
+                target_height: int = 0,
+            ) -> Any:
+                found = orig_wait_feature(
+                    self_ff,
+                    feature,
+                    horizontal_variance=horizontal_variance,
+                    vertical_variance=vertical_variance,
+                    threshold=threshold,
+                    time_out=time_out,
+                    pre_action=pre_action,
+                    post_action=post_action,
+                    use_gray_scale=use_gray_scale,
+                    box=box,
+                    raise_if_not_found=False,
+                    canny_lower=canny_lower,
+                    canny_higher=canny_higher,
+                    settle_time=settle_time,
+                    frame_processor=frame_processor,
+                    target_height=target_height,
+                )
+                if found is not None:
+                    return found
+
+                vision = llm_vision_getter()
+                if raise_if_not_found and vision is not None and isinstance(feature, str) and time_out >= 1.0:
+                    if getattr(vision, "enabled", False) and getattr(vision, "fallback_enabled", False):
+                        try:
+                            cap = _get_active_capture()
+                            if cap is not None and cap.connected():
+                                shot = cap.capture_jpeg(quality=85)
+                                if shot:
+                                    res = vision.locate_by_prompt(feature, shot, label=f"fallback:{feature}")
+                                    if res.found and res.confidence >= float(getattr(vision, "min_confidence", 0.7)):
+                                        px = int(res.x * cap.width)
+                                        py = int(res.y * cap.height)
+                                        bw = max(20, int(res.width * cap.width))
+                                        bh = max(20, int(res.height * cap.height))
+                                        return Box(max(0, px - bw // 2), max(0, py - bh // 2), bw, bh, confidence=res.confidence, name=feature)
+                        except Exception as llm_err:
+                            logger.debug("LLM fallback locate failed for %s: %s", feature, llm_err)
+
+                if raise_if_not_found:
+                    from ok.task.exceptions import WaitFailedException
+
+                    raise WaitFailedException(f"wait_feature timeout: {feature}")
+                return None
+
+            _patch(FindFeature, "wait_feature", _llm_enhanced_wait_feature)
+            installed["llm_wait_feature"] = True
+        except Exception as e:
+            logger.debug("Skipping FindFeature LLM fallback hook: %s", e)
+            installed["llm_wait_feature"] = False
+
+    _ACTIVE = True
+    return installed
