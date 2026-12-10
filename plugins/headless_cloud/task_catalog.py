@@ -303,6 +303,8 @@ class TaskCatalog:
                         "description": self._tr(raw_desc),
                         "group": self._tr(raw_group) if raw_group else ("日常与业务" if kind == "onetime" else "触发器"),
                         "config_count": cfg_count,
+                        "has_config": cfg_count > 0,
+                        "visible": True,
                     }
                 )
                 idx += 1
@@ -345,17 +347,35 @@ class TaskCatalog:
                     {"value": opt, "label": self._tr(str(opt))}
                     for opt in raw_type["options"]
                 ]
-            fields.append(
-                {
-                    "key": key,
-                    "label": self._tr(key),
-                    "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
-                    "type": ftype,
-                    "value": val,
-                    "default": default_val,
-                    "options": options,
-                }
-            )
+            _UI_KIND_MAP = {
+                "bool": "boolean",
+                "drop_down": "select",
+                "multi_selection": "multi_selection",
+                "int": "integer",
+                "float": "number",
+                "list": "list",
+                "text_edit": "multiline",
+                "str": "text",
+            }
+            ui_kind = _UI_KIND_MAP.get(ftype, "text")
+            field_entry: dict[str, Any] = {
+                "key": key,
+                "label": self._tr(key),
+                "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
+                "type": ftype,
+                "kind": ui_kind,
+                "value": val,
+                "default": default_val,
+                "options": options,
+            }
+            if isinstance(raw_type, dict):
+                if "min" in raw_type or "minimum" in raw_type:
+                    field_entry["minimum"] = raw_type.get("minimum", raw_type.get("min"))
+                if "max" in raw_type or "maximum" in raw_type:
+                    field_entry["maximum"] = raw_type.get("maximum", raw_type.get("max"))
+                if isinstance(raw_type.get("sub_configs"), dict):
+                    field_entry["sub_configs"] = raw_type["sub_configs"]
+            fields.append(field_entry)
         return fields
 
     def get_task_config_detail(self, task_id: str | int, *, ok_inst: Any = None) -> dict[str, Any]:

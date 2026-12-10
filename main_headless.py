@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 from pathlib import Path
@@ -63,6 +64,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     _configure_logging(args.log_level)
+
+    # Redirect win32_compat runtime lock/cache directory away from repo_dir before importing stubs
+    if args.logs_dir:
+        os.environ.setdefault("OKEF_LOGS_DIR", str(Path(args.logs_dir).resolve()))
 
     # Install non-Windows Win32 & headless Qt compat stubs BEFORE importing ok or src.*
     from plugins.headless_cloud.win32_compat import install_win32_compat

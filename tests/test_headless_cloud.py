@@ -10,15 +10,24 @@ from plugins.headless_cloud.win32_compat import install_win32_compat
 
 install_win32_compat()
 
-from plugins.headless_cloud import EXIT_OK, ServerMaintenanceError
+from plugins.headless_cloud import (
+    CloudLoginRequiredError,
+    EXIT_CANCELLED,
+    EXIT_ERROR,
+    EXIT_LOGIN_REQUIRED,
+    EXIT_OK,
+    ServerMaintenanceError,
+)
 from plugins.headless_cloud.browser_interaction import EfBrowserInteraction
 from plugins.headless_cloud.config_overlay import (
     DEFAULT_CLOUD_URL,
     PluginSettingsStore,
     build_headless_ok_config,
 )
+from plugins.headless_cloud.headless_browser import sanitize_account_tag
 from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
 from plugins.headless_cloud.hypergryph_cloud import HypergryphCloudManager, _extract_queue_info
+from plugins.headless_cloud.llm_vision import LlmVisionResult
 from plugins.headless_cloud.runtime import HeadlessRuntime
 from plugins.headless_cloud.server import HeadlessApiService, build_openapi_spec
 
@@ -36,15 +45,20 @@ class _FakeCapture:
         self.deltas: list[tuple[int, int]] = []
         self.drags: list[tuple[float, float, float, float]] = []
         self.keys: list[tuple[str, str]] = []
-        self._last_http_error: dict[str, Any] | None = None
+        self._last_http_error: Any = None
         self.qr_present = False
         self.captcha_present = False
+        self.account_tag = "default"
+        self.cdp_url = ""
+        self.frame_source = "Playwright screenshot"
+        self.closed_count = 0
 
     def connected(self) -> bool:
         return self._connected
 
     def close(self) -> None:
         self._connected = False
+        self.closed_count += 1
 
     def get_current_url(self) -> str:
         return self.url
@@ -52,7 +66,7 @@ class _FakeCapture:
     def get_visible_text(self) -> str:
         return self.text
 
-    def has_live_game_stream(self) -> bool:
+    def has_live_webrtc_video(self) -> bool:
         return self.has_stream
 
     def get_auth_signals(self) -> dict[str, Any]:
@@ -287,3 +301,311 @@ def test_http_api_service_endpoints(tmp_path: Path):
     cap.qr_present = True
     st_qr, qr_bytes, qr_media = svc.get_qrcode_image_bytes()
     assert st_qr == 200 and qr_media == "image/png" and qr_bytes.startswith(b"\x89PNG")
+
+    # X-Access-Token accepted & POST /api/auth validates explicit body token strictly
+    code, _ = svc.handle_json("GET", "/api/tasks", x_access_token="test-secret")
+    assert code == 200
+    code, _ = svc.handle_json("POST", "/api/auth", body={"token": "wrong-token"}, auth_header=hdr)
+    assert code == 401
+    code, _ = svc.handle_json("POST", "/api/auth", body={"token": "test-secret"}, auth_header="")
+    assert code == 200
+
+    # Invalid numeric params return 400 instead of 500
+    code, _ = svc.handle_json("GET", "/api/backend/logs", query={"limit": "not-an-int"}, auth_header=hdr)
+    assert code == 400
+    code, _ = svc.handle_json("POST", "/api/cloudgame/enter", body={"timeout": "abc"}, auth_header=hdr)
+    assert code == 400
+
+
+def test_sanitize_account_tag_unified_ascii():
+    assert sanitize_account_tag("default") == "default"
+    assert sanitize_account_tag("user@example.com") == "user_example_com"
+    assert sanitize_account_tag("  acc.1 / 中文  ") == "acc_1"
+    assert sanitize_account_tag("___") == "default"
+    assert sanitize_account_tag("") == "default"
+    assert sanitize_account_tag("My-Tag_01") == "My-Tag_01"
+
+
+def test_env_overrides_not_persisted_and_empty_cdp_disables(tmp_path: Path, monkeypatch):
+    cfg_path = tmp_path / "headless_cloud.json"
+    cfg_path.write_text(
+        json.dumps({"cloud": {"cdp_url": "http://127.0.0.1:9222", "isolate_task_worker": True}}),
+        encoding="utf-8",
+    )
+
+    # Active CDP env overrides in memory, but save() must NOT persist them to disk
+    monkeypatch.setenv("OKEF_CDP_URL", "http://127.0.0.1:9333")
+    monkeypatch.setenv("OKEF_ISOLATE_TASK_WORKER", "false")
+    monkeypatch.setenv("OKEF_PORT", "15076")
+
+    store = PluginSettingsStore(path=cfg_path)
+    eff = store.get()
+    assert eff["cloud"]["cdp_url"] == "http://127.0.0.1:9333"
+    assert eff["cloud"]["isolate_task_worker"] is False
+    assert eff["server"]["port"] == 15076
+
+    # Echoing full GET /api/settings back into PUT /api/settings must NOT persist env overrides
+    echoed = store.get_public()
+    echoed["notify"]["cooldown_seconds"] = 120
+    store.update(echoed)
+    persisted = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert persisted["cloud"]["cdp_url"] == "http://127.0.0.1:9222"
+    assert persisted["cloud"]["isolate_task_worker"] is True
+    assert persisted["server"]["port"] == 5076
+    assert persisted["notify"]["cooldown_seconds"] == 120
+
+    # Explicit empty OKEF_CDP_URL="" must actively disable stale disk cdp_url AND propagate into build_headless_ok_config
+    monkeypatch.setenv("OKEF_CDP_URL", "")
+    assert store.get()["cloud"]["cdp_url"] == ""
+    built = build_headless_ok_config({"use_gui": True}, store.get())
+    assert "cdp_url" in built["browser"] and built["browser"]["cdp_url"] == ""
+
+
+def test_runtime_paths_default_outside_repo_dir(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("OKEF_LOGS_DIR", raising=False)
+    monkeypatch.delenv("OKEF_RUNTIME_DIR", raising=False)
+    configs_dir = tmp_path / "configs"
+    logs_dir = tmp_path / "logs"
+    rt = HeadlessRuntime(configs_dir=configs_dir, logs_dir=logs_dir)
+    assert rt.settings_store.path == configs_dir / "headless_cloud.json"
+    assert rt.settings_store.key_path == configs_dir / ".headless_cloud.key"
+    assert rt.llm_vision.debug_dir == logs_dir / "llm_vision"
+
+    from plugins.headless_cloud.win32_compat import _resolve_compat_base_dir
+
+    assert _resolve_compat_base_dir() == logs_dir.resolve() / ".runtime"
+
+
+def test_http_error_tuple_maintenance_and_status_fields(tmp_path: Path):
+    import time
+
+    cap = _FakeCapture()
+    cap.text = "normal lobby text"
+    cap._last_http_error = (503, "https://endfield.hypergryph.com/cloud", time.monotonic())
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    detail = mgr.check_web_maintenance(confirm=False)
+    assert detail and "503" in detail
+
+    mgr.reset_maintenance()
+    cap._last_http_error = None
+    cap.text = "开始游戏 退出登录"
+    st = mgr.inspect_state()
+    assert st["state"] == "logged_in_lobby"
+    assert st["logged_in"] is True
+    assert st["frame_source"] == "Playwright screenshot"
+
+
+def test_task_catalog_schema_fields_for_webui(tmp_path: Path):
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    tasks = rt.list_tasks()
+    daily = next(t for t in tasks if t["class_name"] == "DailyTask")
+    assert "has_config" in daily and isinstance(daily["has_config"], bool)
+    assert daily["visible"] is True
+
+    detail = rt.get_task_config("DailyTask")
+    assert detail["fields"]
+    valid_kinds = {"boolean", "select", "multi_selection", "integer", "number", "list", "multiline", "text"}
+    for f in detail["fields"]:
+        assert f["kind"] in valid_kinds
+
+
+def test_runtime_task_lifecycle_login_cleanup_abort_and_error(tmp_path: Path):
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    cap = _FakeCapture()
+    rt._browser_capture = cap  # type: ignore[assignment]
+
+    # 1. EXIT_LOGIN_REQUIRED must still close browser when exit_browser_after=True
+    rt.ensure_browser_started = lambda *a, **kw: {"state": "need_login"}  # type: ignore[method-assign]
+    rt.cloud.enter_game = lambda **kw: (_ for _ in ()).throw(CloudLoginRequiredError("expired"))  # type: ignore[method-assign]
+    rc = rt.run_tasks_blocking(["DailyTask"], exit_browser_after=True, notify=False)
+    assert rc == EXIT_LOGIN_REQUIRED
+    assert cap.closed_count == 1
+    assert rt._browser_capture is None
+    assert rt.task_status["running"] is False
+    assert rt.task_status["last_exit_code"] == EXIT_LOGIN_REQUIRED
+
+    # 2. Aborted run must report cancelled (non-zero), NOT success
+    rt._browser_capture = _FakeCapture()  # type: ignore[assignment]
+    rt.cloud.enter_game = lambda **kw: {"ok": True, "state": "in_game"}  # type: ignore[method-assign]
+    rt.ensure_ok_initialized = lambda: object()  # type: ignore[method-assign]
+
+    def _abort_during_task(_ok_inst, _sel):
+        rt._task_stop_event.set()
+
+    rt._execute_single_ok_task = _abort_during_task  # type: ignore[method-assign]
+    rc2 = rt.run_tasks_blocking(["DailyTask"], exit_browser_after=True, notify=False)
+    assert rc2 == EXIT_CANCELLED
+    assert rt.task_status["last_result"] == "cancelled"
+    assert rt.task_status["last_exit_code"] == EXIT_CANCELLED
+    assert rt.task_status["running"] is False
+
+    # 3. _execute_single_ok_task must surface exceptions thrown inside task_obj.run()
+    rt2 = HeadlessRuntime(configs_dir=tmp_path / "configs2", logs_dir=tmp_path / "logs2")
+
+    class _FakeTask:
+        name = "FakeTask"
+        enabled = False
+
+        def run(self):
+            raise RuntimeError("boom inside ok task")
+
+    class _FakeStartController:
+        def do_start(self, task_obj, exit_after=False):
+            try:
+                task_obj.run()
+            except RuntimeError:
+                pass
+            return True
+
+    class _FakeOk:
+        class headless_app:
+            start_controller = _FakeStartController()
+
+        class task_executor:
+            current_task = None
+
+        def get_task(self, _sel):
+            return _FakeTask(), False
+
+    try:
+        rt2._execute_single_ok_task(_FakeOk(), "FakeTask")
+        raise AssertionError("Expected RuntimeError to propagate")
+    except RuntimeError as exc:
+        assert "boom inside ok task" in str(exc)
+
+
+def test_llm_fallback_uses_pixel_box_and_budget():
+    cap = _FakeCapture()
+
+    class _FakeVision:
+        enabled = True
+        fallback_enabled = True
+        min_confidence = 0.7
+        calls = 0
+
+        def try_consume_fallback_budget(self) -> bool:
+            self.calls += 1
+            return self.calls == 1
+
+        def locate_by_prompt(self, prompt: str, shot: bytes, label: str = "") -> LlmVisionResult:
+            return LlmVisionResult(found=True, box=(0.1, 0.2, 0.3, 0.4), confidence=0.92, reason="ok")
+
+    vision = _FakeVision()
+    try:
+        from ok.task.task import FindFeature
+
+        orig_wf = FindFeature.wait_feature
+        FindFeature.wait_feature = lambda self, *a, **kw: None  # type: ignore[method-assign]
+        try:
+            res_hooks = install_hooks(capture_getter=lambda: cap, llm_vision_getter=lambda: vision)
+            assert res_hooks.get("llm_wait_feature") is True
+            ff = FindFeature.__new__(FindFeature)
+            box = ff.wait_feature("start_btn", time_out=2.0, raise_if_not_found=True)
+            assert box is not None
+            assert box.x == round(0.1 * 1920)
+            assert box.y == round(0.2 * 1080)
+            assert box.width == round(0.3 * 1920) - round(0.1 * 1920)
+            assert box.height == round(0.4 * 1080) - round(0.2 * 1080)
+            assert vision.calls == 1
+        finally:
+            uninstall_hooks()
+            FindFeature.wait_feature = orig_wf  # type: ignore[method-assign]
+    except ImportError:
+        pass
+
+
+def test_account_tag_switch_closes_old_capture(tmp_path: Path, monkeypatch):
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    old_cap = _FakeCapture()
+    old_cap.account_tag = "acc_a"
+    rt._browser_capture = old_cap  # type: ignore[assignment]
+
+    created: list[dict[str, Any]] = []
+
+    class _DummyCapture(_FakeCapture):
+        def __init__(self, cfg: dict[str, Any], exit_event: Any, global_config: Any = None):
+            super().__init__()
+            self.account_tag = cfg["account_tag"]
+            self.cdp_url = cfg.get("cdp_url", "")
+            created.append(cfg)
+
+        def start_browser(self) -> None:
+            self._connected = True
+
+    import plugins.headless_cloud.runtime as rt_mod
+
+    monkeypatch.setattr(rt_mod, "HeadlessBrowserCaptureMethod", _DummyCapture)
+    rt.ensure_browser_started(account_tag="acc.b", persist_tag=False)
+    assert old_cap.closed_count == 1
+    assert len(created) == 1
+    assert created[0]["account_tag"] == "acc_b"
+
+
+def test_ocr_maintenance_hook_triggers_callback_and_raises():
+    try:
+        from ok.ocr.OCR import OCR
+    except ImportError:
+        return
+
+    orig_ocr = OCR.ocr
+    seen: list[ServerMaintenanceError] = []
+
+    class _FakeBox:
+        def __init__(self, name: str):
+            self.name = name
+
+    OCR.ocr = lambda self, *a, **kw: [_FakeBox("服务器正在维护")]  # type: ignore[method-assign]
+    try:
+        res = install_hooks(
+            maintenance_checker=lambda boxes, _ocr: "服务器正在维护" if boxes else None,
+            on_maintenance=lambda err: seen.append(err),
+        )
+        assert res.get("ocr_maintenance") is True
+        ocr_inst = OCR.__new__(OCR)
+        try:
+            ocr_inst.ocr()
+            raise AssertionError("Expected ServerMaintenanceError")
+        except ServerMaintenanceError as err:
+            assert "服务器正在维护" in err.detail
+            assert len(seen) == 1
+    finally:
+        uninstall_hooks()
+        OCR.ocr = orig_ocr  # type: ignore[method-assign]
+
+
+def test_ok_logger_path_redirect_and_log_buffer_reattach(tmp_path: Path):
+    import logging
+
+    logs_dir = tmp_path / "custom_logs"
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=logs_dir)
+    try:
+        import ok.util.logger as ok_logger
+
+        res = install_hooks(logs_dir=logs_dir)
+        assert res.get("ok_logger_path") is True
+        resolved_dir = ok_logger.get_relative_path("logs")
+        resolved_file = ok_logger.get_relative_path("logs/ok-script.log")
+        assert Path(resolved_dir) == logs_dir.resolve()
+        assert Path(resolved_file) == logs_dir.resolve() / "ok-script.log"
+
+        # Simulate ok-script config_logger() wiping root handlers, then verify _attach_log_buffer() restores SSE capture
+        root_lg = logging.getLogger()
+        orig_handlers = list(root_lg.handlers)
+        try:
+            root_lg.handlers = []
+            assert rt.log_buffer not in root_lg.handlers
+            rt._attach_log_buffer()
+            assert rt.log_buffer in root_lg.handlers
+            assert rt.log_buffer in logging.getLogger("ok").handlers
+        finally:
+            root_lg.handlers = orig_handlers
+    except ImportError:
+        pass
+    finally:
+        uninstall_hooks()

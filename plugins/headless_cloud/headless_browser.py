@@ -132,7 +132,7 @@ except ImportError:
 
 
 def sanitize_account_tag(account_tag: str) -> str:
-    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (account_tag or "").strip())
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", (account_tag or "").strip()).strip("_")
     return safe or "default"
 
 
@@ -252,16 +252,20 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self.config.get("profile_root", "cache/playwright_headless"),
             self.account_tag,
         )
-        self.cdp_url = (
-            self.config.get("cdp_url")
-            or os.environ.get("OKEF_CDP_URL")
-            or os.environ.get("CGM_BROWSER_CDP_URL")
-            or ""
-        ).strip()
+        if "cdp_url" in self.config:
+            self.cdp_url = str(self.config.get("cdp_url") or "").strip()
+        elif "OKEF_CDP_URL" in os.environ:
+            self.cdp_url = os.environ.get("OKEF_CDP_URL", "").strip()
+        elif "CGM_BROWSER_CDP_URL" in os.environ:
+            self.cdp_url = os.environ.get("CGM_BROWSER_CDP_URL", "").strip()
+        else:
+            self.cdp_url = ""
 
         self.playwright = None
         self._cdp_browser = None
         self._owns_browser = True
+        self._cdp_script_ids: list[str] = []
+        self._cdp_emulation_applied = False
         self.browser = None
         self.page = None
         self._cdp = None
@@ -367,9 +371,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     async def _launch_browser_async(self) -> None:
         from playwright.async_api import async_playwright
 
+        # Clean up any stale prior connection before creating a fresh Playwright instance
+        if self.playwright is not None or self.browser is not None or self.page is not None:
+            await self._close_async()
+
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
         self._last_http_error = None
+        self._cdp_script_ids = []
+        self._cdp_emulation_applied = False
         width, height = self._size
 
         if self.cdp_url:
@@ -444,22 +454,26 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             if self.browser is None:
                 raise CaptureException("Failed to launch Chromium browser: " + "; ".join(launch_errors))
 
-        # Inject pointer-lock policy
+        # Prepare init scripts (pointer-lock policy & WebRTC PeerConnection registry)
         pointer_lock_mode = self.config.get("fake_pointer_lock", True)
+        init_scripts: list[str] = []
         if pointer_lock_mode is True:
-            await self.browser.add_init_script(script=f"({FAKE_POINTER_LOCK_JS})()")
+            init_scripts.append(f"({FAKE_POINTER_LOCK_JS})()")
         elif pointer_lock_mode == "block":
-            await self.browser.add_init_script(script=f"({BLOCK_POINTER_LOCK_JS})()")
+            init_scripts.append(f"({BLOCK_POINTER_LOCK_JS})()")
 
-        # Inject WebRTC PeerConnection registry before navigating
         if self.capture_mode == "webrtc":
             try:
                 from ok.device.capture_methods.browser_webrtc import PEER_CONNECTION_REGISTRY_JS
 
-                await self.browser.add_init_script(script=f"({PEER_CONNECTION_REGISTRY_JS})()")
+                init_scripts.append(f"({PEER_CONNECTION_REGISTRY_JS})()")
             except ImportError:
                 logger.warning("ok.device.capture_methods.browser_webrtc unavailable; using screenshot capture.")
                 self.capture_mode = "screenshot"
+
+        if self._owns_browser:
+            for src in init_scripts:
+                await self.browser.add_init_script(script=src)
 
         await asyncio.sleep(0.1)
         url = self.config.get("url") or "https://endfield.hypergryph.com/cloud"
@@ -485,13 +499,23 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         self.page.on("response", _on_response)
 
-        # Open CDP session & enforce exact viewport metrics (important in headless Chromium)
+        # Open CDP session, register removable document scripts (CDP mode), & enforce exact viewport metrics
         try:
             self._cdp = await self.browser.new_cdp_session(self.page)
+            if not self._owns_browser:
+                for src in init_scripts:
+                    try:
+                        res = await self._cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": src})
+                        ident = res.get("identifier") if isinstance(res, dict) else None
+                        if ident:
+                            self._cdp_script_ids.append(str(ident))
+                    except Exception as e:
+                        logger.debug("CDP addScriptToEvaluateOnNewDocument skipped: %s", e)
             await self._cdp.send(
                 "Emulation.setDeviceMetricsOverride",
                 {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False},
             )
+            self._cdp_emulation_applied = True
         except Exception as e:
             logger.debug("CDP Emulation.setDeviceMetricsOverride skipped: %s", e)
 
@@ -518,6 +542,18 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
     async def _close_async(self) -> None:
         if self._cdp is not None:
+            for ident in list(self._cdp_script_ids):
+                try:
+                    await self._cdp.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": ident})
+                except Exception:
+                    pass
+            self._cdp_script_ids.clear()
+            if not self._owns_browser and self._cdp_emulation_applied:
+                try:
+                    await self._cdp.send("Emulation.clearDeviceMetricsOverride")
+                except Exception:
+                    pass
+            self._cdp_emulation_applied = False
             try:
                 await self._cdp.detach()
             except Exception:
@@ -565,6 +601,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self.loop.call_soon_threadsafe(self.loop.stop)
         if self.loop_thread.is_alive():
             self.loop_thread.join(timeout=3.0)
+        if not self.loop.is_running() and not self.loop.is_closed():
+            try:
+                self.loop.close()
+            except Exception:
+                pass
         self._frame_source = None
 
     # ── Frame capture (OK-EF BaseCaptureMethod interface) ──

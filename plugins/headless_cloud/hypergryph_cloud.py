@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 from plugins.headless_cloud import CloudLoginRequiredError, ServerMaintenanceError
 from plugins.headless_cloud.config_overlay import DEFAULT_MAINTENANCE_KEYWORDS
+from plugins.headless_cloud.headless_browser import sanitize_account_tag
 
 logger = logging.getLogger("headless_cloud.hypergryph")
 
@@ -187,9 +188,12 @@ class HypergryphCloudManager:
         cap = self._capture()
         connected = bool(cap is not None and cap.connected())
         with self._lock:
+            eff_state = self.state if connected or self.state == "maintenance" else "stopped"
             return {
-                "state": self.state if connected or self.state == "maintenance" else "stopped",
+                "state": eff_state,
                 "connected": connected,
+                "logged_in": eff_state in ("logged_in_lobby", "in_queue", "in_game"),
+                "frame_source": str(getattr(cap, "frame_source", "none") or "none") if connected else "none",
                 "url": self.url or (cap.get_current_url() if connected else ""),
                 "detail": self.detail,
                 "queue": self.queue_info,
@@ -227,8 +231,26 @@ class HypergryphCloudManager:
 
         for i in range(max(1, checks)):
             http_err = getattr(cap, "_last_http_error", None)
-            if isinstance(http_err, dict) and int(http_err.get("status", 0)) in (502, 503, 504):
-                matched_detail = f"HTTP {http_err.get('status')} ({http_err.get('url', '')})"
+            err_status = 0
+            err_url = ""
+            err_fresh = True
+            if isinstance(http_err, (tuple, list)) and len(http_err) >= 2:
+                try:
+                    err_status = int(http_err[0])
+                except (TypeError, ValueError):
+                    err_status = 0
+                err_url = str(http_err[1] or "")
+                if len(http_err) >= 3 and isinstance(http_err[2], (int, float)):
+                    err_fresh = (time.monotonic() - float(http_err[2])) <= 60.0
+            elif isinstance(http_err, dict):
+                try:
+                    err_status = int(http_err.get("status", 0))
+                except (TypeError, ValueError):
+                    err_status = 0
+                err_url = str(http_err.get("url", "") or "")
+
+            if err_fresh and err_status in (502, 503, 504):
+                matched_detail = f"HTTP {err_status} ({err_url})"
             else:
                 text = cap.get_visible_text()
                 matched_detail = self._match_maintenance_text(text)
@@ -295,7 +317,7 @@ class HypergryphCloudManager:
             return {"connected": False}
 
         url = cap.get_current_url()
-        has_stream = bool(cap.has_live_game_stream())
+        has_stream = bool(cap.has_live_webrtc_video())
         auth = cap.get_auth_signals()
         frame_texts: list[str] = []
         main_text = ""
@@ -542,7 +564,7 @@ class HypergryphCloudManager:
             state = cap.export_storage_state()
             if not state:
                 return None
-            safe = re.sub(r'[\\/:*?"<>|\s]+', "_", (account_tag or "default").strip()) or "default"
+            safe = sanitize_account_tag(account_tag)
             self.sessions_dir.mkdir(parents=True, exist_ok=True)
             out = self.sessions_dir / f"{safe}.json"
             out.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")

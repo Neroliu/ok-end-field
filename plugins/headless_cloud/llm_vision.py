@@ -134,7 +134,7 @@ class LlmVision:
         return self.is_enabled and bool(self.base_url and self.model)
 
     @classmethod
-    def from_dict(cls, config: dict[str, Any]) -> "LlmVision":
+    def from_dict(cls, config: dict[str, Any], *, debug_dir: str | Path | None = None) -> "LlmVision":
         cfg = config or {}
         rf = cfg.get("response_format", {"type": "json_object"})
         return cls(
@@ -152,6 +152,7 @@ class LlmVision:
             cooldown_seconds=float(cfg.get("cooldown_seconds", 5.0)),
             max_calls_per_task=int(cfg.get("max_calls_per_task", 15)),
             save_debug_images=bool(cfg.get("save_debug_images", False)),
+            debug_dir=debug_dir if debug_dir is not None else cfg.get("debug_dir", "logs/llm_vision"),
         )
 
     def reset_task_budget(self) -> None:

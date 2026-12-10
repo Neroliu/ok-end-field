@@ -195,6 +195,7 @@ class PluginSettingsStore:
     def __init__(self, path: str | Path = DEFAULT_SETTINGS_PATH, key_path: str | Path | None = None):
         self.path = Path(path)
         self.key_path = Path(key_path) if key_path else self.path.parent / ".headless_cloud.key"
+        self._file_data: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self._data: dict[str, Any] = copy.deepcopy(DEFAULT_PLUGIN_SETTINGS)
         self.load()
 
@@ -210,8 +211,14 @@ class PluginSettingsStore:
         merged["llm_vision"]["api_key"] = decrypt_secret(llm_key, self.key_path)
         tg_tok = merged["notify"].get("telegram_bot_token", "")
         merged["notify"]["telegram_bot_token"] = decrypt_secret(tg_tok, self.key_path)
-        self._apply_env_overrides(merged)
-        self._data = merged
+        self._file_data = merged
+        self._refresh_effective()
+        return self._data
+
+    def _refresh_effective(self) -> dict[str, Any]:
+        effective = copy.deepcopy(self._file_data)
+        self._apply_env_overrides(effective)
+        self._data = effective
         return self._data
 
     @staticmethod
@@ -225,8 +232,13 @@ class PluginSettingsStore:
             data["cloud"]["mute_audio"] = _parse_bool(env["OKEF_MUTE_AUDIO"])
         if env.get("OKEF_BROWSER_PATH"):
             data["cloud"]["executable_path"] = env["OKEF_BROWSER_PATH"].strip()
-        if env.get("OKEF_CDP_URL") or env.get("CGM_BROWSER_CDP_URL"):
-            data["cloud"]["cdp_url"] = (env.get("OKEF_CDP_URL") or env.get("CGM_BROWSER_CDP_URL") or "").strip()
+        elif env.get("CGM_BROWSER_PATH"):
+            data["cloud"]["executable_path"] = env["CGM_BROWSER_PATH"].strip()
+        # Honor explicit empty OKEF_CDP_URL="" / CGM_BROWSER_CDP_URL="" to actively disable CDP
+        if "OKEF_CDP_URL" in env:
+            data["cloud"]["cdp_url"] = env["OKEF_CDP_URL"].strip()
+        elif "CGM_BROWSER_CDP_URL" in env:
+            data["cloud"]["cdp_url"] = env["CGM_BROWSER_CDP_URL"].strip()
         if env.get("OKEF_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKEF_PROFILE_ROOT"].strip()
         if env.get("OKEF_ACCOUNT_TAG"):
@@ -266,7 +278,7 @@ class PluginSettingsStore:
             data["scheduler"]["enabled"] = True
 
     def get(self) -> dict[str, Any]:
-        return copy.deepcopy(self._data)
+        return copy.deepcopy(self._refresh_effective())
 
     def get_public(self) -> dict[str, Any]:
         """Return settings with sensitive keys masked for safe HTTP API display."""
@@ -279,9 +291,31 @@ class PluginSettingsStore:
         public["notify"]["telegram_bot_token"] = mask_secret(tg_tok)
         return public
 
+    @staticmethod
+    def _strip_env_controlled_keys(cleaned: dict[str, Any]) -> None:
+        """Prevent echoing GET /api/settings back into PUT /api/settings from persisting env overrides."""
+        env = os.environ
+        cloud_patch = cleaned.get("cloud")
+        if isinstance(cloud_patch, dict):
+            if "OKEF_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
+                cloud_patch.pop("cdp_url", None)
+            if env.get("OKEF_ISOLATE_TASK_WORKER") is not None:
+                cloud_patch.pop("isolate_task_worker", None)
+            if env.get("OKEF_PROFILE_ROOT"):
+                cloud_patch.pop("profile_root", None)
+            if env.get("OKEF_BROWSER_PATH") or env.get("CGM_BROWSER_PATH"):
+                cloud_patch.pop("executable_path", None)
+        server_patch = cleaned.get("server")
+        if isinstance(server_patch, dict):
+            if env.get("OKEF_HOST"):
+                server_patch.pop("host", None)
+            if env.get("OKEF_PORT"):
+                server_patch.pop("port", None)
+
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
-        """Merge partial updates and persist with secrets encrypted."""
+        """Merge partial updates into persisted user settings without leaking env overrides to disk."""
         cleaned = copy.deepcopy(patch)
+        self._strip_env_controlled_keys(cleaned)
         if isinstance(cleaned.get("llm_vision"), dict):
             incoming_key = cleaned["llm_vision"].get("api_key")
             if isinstance(incoming_key, str) and "****" in incoming_key:
@@ -293,12 +327,13 @@ class PluginSettingsStore:
                 cleaned["notify"].pop("telegram_bot_token", None)
             cleaned["notify"].pop("telegram_bot_token_set", None)
 
-        self._data = _deep_merge(self._data, cleaned)
+        self._file_data = _deep_merge(self._file_data, cleaned)
+        self._refresh_effective()
         self.save()
         return self.get_public()
 
     def save(self) -> None:
-        to_write = copy.deepcopy(self._data)
+        to_write = copy.deepcopy(self._file_data)
         to_write["llm_vision"]["api_key"] = encrypt_secret(
             to_write["llm_vision"].get("api_key", ""), self.key_path
         )
@@ -352,8 +387,7 @@ def build_headless_ok_config(
     browser_cfg["fake_pointer_lock"] = bool(cloud.get("fake_pointer_lock", True))
     browser_cfg["account_tag"] = cloud.get("account_tag") or "default"
     browser_cfg["profile_root"] = cloud.get("profile_root") or "cache/playwright_headless"
-    if cloud.get("cdp_url"):
-        browser_cfg["cdp_url"] = cloud["cdp_url"]
+    browser_cfg["cdp_url"] = str(cloud.get("cdp_url") or "").strip()
     browser_cfg["navigation_timeout"] = int(cloud.get("navigation_timeout", 60))
     if cloud.get("executable_path"):
         browser_cfg["executable_path"] = cloud["executable_path"]

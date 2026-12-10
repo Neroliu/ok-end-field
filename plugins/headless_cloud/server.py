@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import secrets
+import time
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,35 @@ from plugins.headless_cloud.runtime import HeadlessRuntime
 logger = logging.getLogger("headless_cloud.server")
 
 STATIC_INDEX_PATH = Path(__file__).resolve().parent / "static" / "index.html"
+SSE_KEEPALIVE_INTERVAL = 15.0
+
+
+def _parse_int(value: Any, default: int, *, name: str = "param", minimum: int | None = None, maximum: int | None = None) -> int:
+    if value is None or value == "":
+        num = default
+    else:
+        try:
+            num = int(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid integer for '{name}': {value!r}") from exc
+    if minimum is not None and num < minimum:
+        num = minimum
+    if maximum is not None and num > maximum:
+        num = maximum
+    return num
+
+
+def _parse_float(value: Any, default: float, *, name: str = "param", minimum: float | None = None) -> float:
+    if value is None or value == "":
+        num = default
+    else:
+        try:
+            num = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid number for '{name}': {value!r}") from exc
+    if minimum is not None and num < minimum:
+        num = minimum
+    return num
 
 
 def envelope(success: bool, message: str = "ok", data: Any = None) -> dict[str, Any]:
@@ -93,13 +123,15 @@ class HeadlessApiService:
         env_token = os.environ.get("OKEF_ACCESS_TOKEN", "")
         self.access_token = (access_token if access_token is not None else env_token).strip()
 
-    def is_authorized(self, auth_header: str = "", query_token: str = "") -> bool:
+    def is_authorized(self, auth_header: str = "", query_token: str = "", x_access_token: str = "") -> bool:
         if not self.access_token:
             return True
         candidate = ""
         if auth_header:
             parts = auth_header.strip().split(" ", 1)
             candidate = parts[1].strip() if len(parts) == 2 and parts[0].lower() == "bearer" else auth_header.strip()
+        if not candidate and x_access_token:
+            candidate = x_access_token.strip()
         if not candidate and query_token:
             candidate = query_token.strip()
         return bool(candidate) and secrets.compare_digest(candidate, self.access_token)
@@ -112,6 +144,7 @@ class HeadlessApiService:
         body: dict[str, Any] | None = None,
         query: dict[str, str] | None = None,
         auth_header: str = "",
+        x_access_token: str = "",
     ) -> tuple[int, dict[str, Any]]:
         m = method.upper()
         q = query or {}
@@ -124,14 +157,24 @@ class HeadlessApiService:
             return 200, build_openapi_spec()
 
         if m == "POST" and p == "/api/auth":
-            tok = str(payload.get("token", ""))
-            ok = self.is_authorized(auth_header=auth_header, query_token=tok or q.get("token", ""))
+            if "token" in payload:
+                ok = self.is_authorized(query_token=str(payload.get("token", "")))
+            else:
+                ok = self.is_authorized(
+                    auth_header=auth_header,
+                    x_access_token=x_access_token,
+                    query_token=q.get("token", ""),
+                )
             return (200, envelope(True, "authorized", {"auth_required": bool(self.access_token)})) if ok else (
                 401,
                 envelope(False, "Invalid access token"),
             )
 
-        if not self.is_authorized(auth_header=auth_header, query_token=q.get("token", "")):
+        if not self.is_authorized(
+            auth_header=auth_header,
+            x_access_token=x_access_token,
+            query_token=q.get("token", ""),
+        ):
             return 401, envelope(False, "Unauthorized: invalid or missing access token")
 
         try:
@@ -206,7 +249,7 @@ class HeadlessApiService:
                 self.runtime.shutdown_ok()
                 return 200, envelope(True, "backend stopped", self.runtime.get_cloud_status(live=False))
             if m == "GET" and p == "/api/backend/logs":
-                limit = int(q.get("limit", "200"))
+                limit = _parse_int(q.get("limit"), 200, name="limit", minimum=1, maximum=2000)
                 return 200, envelope(True, "ok", self.runtime.log_buffer.recent(limit=limit))
 
             # Cloud game lifecycle & login
@@ -220,7 +263,7 @@ class HeadlessApiService:
                 self.runtime.stop_browser()
                 return 200, envelope(True, "browser stopped", self.runtime.cloud.get_status())
             if m == "POST" and p == "/api/cloudgame/enter":
-                timeout = float(payload.get("timeout", 120))
+                timeout = _parse_float(payload.get("timeout"), 120.0, name="timeout", minimum=1.0)
                 tag = payload.get("account_tag") or (self.runtime.settings_store.get().get("cloud") or {}).get(
                     "account_tag", "default"
                 )
@@ -239,8 +282,8 @@ class HeadlessApiService:
                 res = self.runtime.cloud.sms_verify_code(
                     str(payload.get("code", "")),
                     account_tag=tag,
-                    timeout=float(payload.get("timeout", 15.0)),
-                    poll_interval=float(payload.get("poll_interval", 0.5)),
+                    timeout=_parse_float(payload.get("timeout"), 15.0, name="timeout", minimum=1.0),
+                    poll_interval=_parse_float(payload.get("poll_interval"), 0.5, name="poll_interval", minimum=0.1),
                 )
                 ok = bool(res.get("ok")) and bool(res.get("logged_in"))
                 return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
@@ -251,8 +294,8 @@ class HeadlessApiService:
             if m == "POST" and p == "/api/cloudgame/login/open":
                 res = self.runtime.cloud.login_open(
                     force=bool(payload.get("force", False)),
-                    timeout=float(payload.get("timeout", 8.0)),
-                    poll_interval=float(payload.get("poll_interval", 0.4)),
+                    timeout=_parse_float(payload.get("timeout"), 8.0, name="timeout", minimum=0.5),
+                    poll_interval=_parse_float(payload.get("poll_interval"), 0.4, name="poll_interval", minimum=0.1),
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "GET" and p == "/api/cloudgame/login/qrcode":
@@ -267,8 +310,8 @@ class HeadlessApiService:
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/code/send":
                 res = self.runtime.cloud.login_send_code(
-                    timeout=float(payload.get("timeout", 4.0)),
-                    poll_interval=float(payload.get("poll_interval", 0.4)),
+                    timeout=_parse_float(payload.get("timeout"), 4.0, name="timeout", minimum=0.5),
+                    poll_interval=_parse_float(payload.get("poll_interval"), 0.4, name="poll_interval", minimum=0.1),
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "GET" and p == "/api/cloudgame/login/captcha":
@@ -276,7 +319,7 @@ class HeadlessApiService:
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/captcha/interact":
                 action = str(payload.get("action", ""))
-                wait_after = float(payload.get("wait_after", 1.5))
+                wait_after = _parse_float(payload.get("wait_after"), 1.5, name="wait_after", minimum=0.0)
                 raw_params = payload.get("params")
                 params = raw_params if isinstance(raw_params, dict) else {
                     k: v for k, v in payload.items() if k not in ("action", "wait_after")
@@ -292,8 +335,8 @@ class HeadlessApiService:
                 )
                 res = self.runtime.cloud.login_submit(
                     account_tag=tag,
-                    timeout=float(payload.get("timeout", 15.0)),
-                    poll_interval=float(payload.get("poll_interval", 0.5)),
+                    timeout=_parse_float(payload.get("timeout"), 15.0, name="timeout", minimum=1.0),
+                    poll_interval=_parse_float(payload.get("poll_interval"), 0.5, name="poll_interval", minimum=0.1),
                 )
                 ok = bool(res.get("ok")) and bool(res.get("logged_in"))
                 return (200 if ok else 400), envelope(ok, res.get("message", ""), res)
@@ -443,13 +486,17 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
     async def screenshot_endpoint(request: Request) -> Response:
         if not service.is_authorized(
             auth_header=request.headers.get("authorization", ""),
+            x_access_token=request.headers.get("x-access-token", ""),
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
         fmt = request.query_params.get("format", "jpeg")
-        quality = int(request.query_params.get("quality", "70"))
-        width_raw = request.query_params.get("width")
-        width = int(width_raw) if (width_raw and width_raw.isdigit()) else None
+        try:
+            quality = _parse_int(request.query_params.get("quality"), 70, name="quality", minimum=10, maximum=95)
+            width_raw = request.query_params.get("width")
+            width = _parse_int(width_raw, 0, name="width", minimum=1, maximum=3840) if width_raw else None
+        except ValueError as err:
+            return JSONResponse(envelope(False, str(err)), status_code=400)
         status, data, media = await asyncio.to_thread(
             service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width
         )
@@ -458,6 +505,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
     async def captcha_image_endpoint(request: Request) -> Response:
         if not service.is_authorized(
             auth_header=request.headers.get("authorization", ""),
+            x_access_token=request.headers.get("x-access-token", ""),
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
@@ -467,6 +515,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
     async def qrcode_image_endpoint(request: Request) -> Response:
         if not service.is_authorized(
             auth_header=request.headers.get("authorization", ""),
+            x_access_token=request.headers.get("x-access-token", ""),
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
@@ -476,23 +525,39 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
     async def logs_stream_endpoint(request: Request) -> Response:
         if not service.is_authorized(
             auth_header=request.headers.get("authorization", ""),
+            x_access_token=request.headers.get("x-access-token", ""),
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
 
         async def event_gen():
             q = runtime.log_buffer.subscribe()
+            last_seq = 0
+            last_emit = time.monotonic()
             try:
                 for entry in runtime.log_buffer.recent(limit=80):
+                    seq = int(entry.get("seq", 0) or 0)
+                    if seq > last_seq:
+                        last_seq = seq
                     yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                    last_emit = time.monotonic()
                 while not runtime.exit_event.is_set():
                     if await request.is_disconnected():
                         break
                     if q:
                         while q:
                             entry = q.popleft()
+                            seq = int(entry.get("seq", 0) or 0)
+                            if seq and seq <= last_seq:
+                                continue
+                            if seq > last_seq:
+                                last_seq = seq
                             yield f"data: {json.dumps(entry, ensure_ascii=False)}\n\n"
+                            last_emit = time.monotonic()
                     else:
+                        if time.monotonic() - last_emit >= SSE_KEEPALIVE_INTERVAL:
+                            yield ": keepalive\n\n"
+                            last_emit = time.monotonic()
                         await asyncio.sleep(0.3)
             finally:
                 runtime.log_buffer.unsubscribe(q)
@@ -519,6 +584,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             body=body,
             query=dict(request.query_params),
             auth_header=request.headers.get("authorization", ""),
+            x_access_token=request.headers.get("x-access-token", ""),
         )
         return JSONResponse(resp_data, status_code=status)
 
@@ -561,6 +627,7 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
             path = parsed.path
             query = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
             auth = self.headers.get("Authorization", "")
+            x_tok = self.headers.get("X-Access-Token", "")
 
             if self.command == "GET" and path == "/":
                 html = STATIC_INDEX_PATH.read_bytes() if STATIC_INDEX_PATH.is_file() else b"<h1>OK-EF</h1>"
@@ -572,27 +639,43 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                 return
 
             if self.command == "GET" and path == "/api/backend/logs/stream":
-                if not service.is_authorized(auth_header=auth, query_token=query.get("token", "")):
+                if not service.is_authorized(auth_header=auth, x_access_token=x_tok, query_token=query.get("token", "")):
                     self._send_json(401, envelope(False, "Unauthorized"))
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
                 self.end_headers()
                 q = runtime.log_buffer.subscribe()
+                last_seq = 0
+                last_emit = time.monotonic()
                 try:
                     for entry in runtime.log_buffer.recent(limit=80):
+                        seq = int(entry.get("seq", 0) or 0)
+                        if seq > last_seq:
+                            last_seq = seq
                         self.wfile.write(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n".encode("utf-8"))
+                        last_emit = time.monotonic()
                     self.wfile.flush()
-                    import time
 
                     while not runtime.exit_event.is_set():
                         if q:
                             while q:
                                 entry = q.popleft()
+                                seq = int(entry.get("seq", 0) or 0)
+                                if seq and seq <= last_seq:
+                                    continue
+                                if seq > last_seq:
+                                    last_seq = seq
                                 self.wfile.write(f"data: {json.dumps(entry, ensure_ascii=False)}\n\n".encode("utf-8"))
+                                last_emit = time.monotonic()
                             self.wfile.flush()
                         else:
+                            if time.monotonic() - last_emit >= SSE_KEEPALIVE_INTERVAL:
+                                self.wfile.write(b": keepalive\n\n")
+                                self.wfile.flush()
+                                last_emit = time.monotonic()
                             time.sleep(0.3)
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
@@ -605,13 +688,19 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                 "/api/cloudgame/login/captcha/image",
                 "/api/cloudgame/login/qrcode/image",
             ):
-                if not service.is_authorized(auth_header=auth, query_token=query.get("token", "")):
+                if not service.is_authorized(auth_header=auth, x_access_token=x_tok, query_token=query.get("token", "")):
                     self._send_json(401, envelope(False, "Unauthorized"))
                     return
                 if path == "/api/backend/screenshot":
-                    w = int(query["width"]) if query.get("width", "").isdigit() else None
+                    try:
+                        quality = _parse_int(query.get("quality"), 70, name="quality", minimum=10, maximum=95)
+                        w_raw = query.get("width")
+                        w = _parse_int(w_raw, 0, name="width", minimum=1, maximum=3840) if w_raw else None
+                    except ValueError as err:
+                        self._send_json(400, envelope(False, str(err)))
+                        return
                     st, data, media = service.get_screenshot_bytes(
-                        fmt=query.get("format", "jpeg"), quality=int(query.get("quality", "70")), width=w
+                        fmt=query.get("format", "jpeg"), quality=quality, width=w
                     )
                 elif path == "/api/cloudgame/login/captcha/image":
                     st, data, media = service.get_captcha_image_bytes()
@@ -635,7 +724,9 @@ def _run_stdlib_server(runtime: HeadlessRuntime, host: str, port: int) -> None:
                     except json.JSONDecodeError:
                         self._send_json(400, envelope(False, "Invalid JSON"))
                         return
-            st, resp = service.handle_json(self.command, path, body=body, query=query, auth_header=auth)
+            st, resp = service.handle_json(
+                self.command, path, body=body, query=query, auth_header=auth, x_access_token=x_tok
+            )
             self._send_json(st, resp)
 
         def _send_json(self, status: int, data: dict[str, Any]) -> None:

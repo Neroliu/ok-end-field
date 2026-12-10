@@ -11,6 +11,7 @@ __all__ = [
     "PLUGIN_VERSION",
     "EXIT_OK",
     "EXIT_ERROR",
+    "EXIT_CANCELLED",
     "EXIT_MAINTENANCE",
     "EXIT_LOGIN_REQUIRED",
     "HeadlessCloudError",
@@ -25,6 +26,7 @@ PLUGIN_VERSION = "1.0.0"
 # Standardized CLI exit codes for cron / external orchestration
 EXIT_OK = 0
 EXIT_ERROR = 1
+EXIT_CANCELLED = 130
 EXIT_MAINTENANCE = 20
 EXIT_LOGIN_REQUIRED = 21
 

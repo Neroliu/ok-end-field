@@ -12,6 +12,7 @@ import importlib.util
 import logging
 import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,15 @@ logger = logging.getLogger("headless_cloud.win32_compat")
 
 _INSTALLED = False
 _LOCK_FD: int | None = None
+
+
+def _resolve_compat_base_dir() -> Path:
+    """Resolve writable runtime/cache directory outside repo_dir when configured."""
+    for env_key in ("OKEF_RUNTIME_DIR", "OKEF_LOGS_DIR"):
+        raw = (os.environ.get(env_key) or "").strip()
+        if raw:
+            return Path(raw).resolve() / ".runtime"
+    return Path(tempfile.gettempdir()) / "okef_headless_runtime"
 
 
 class _NoOpCallable:
@@ -505,7 +515,7 @@ def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) ->
     except ImportError:
         return True
 
-    target = Path(lock_path) if lock_path else Path("cache") / "okef_headless.lock"
+    target = Path(lock_path) if lock_path else _resolve_compat_base_dir() / "okef_headless.lock"
     target.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o644)
     try:
@@ -560,7 +570,7 @@ def _find_system_font() -> Path | None:
 
 def _ensure_win_env_vars() -> None:
     """Provide safe Windows-style environment variables & a Fonts directory on non-Windows."""
-    compat_root = (Path("cache") / "win_compat").resolve()
+    compat_root = (_resolve_compat_base_dir() / "win_compat").resolve()
     win_dir = Path(os.environ.get("WINDIR") or (compat_root / "Windows"))
     fonts_dir = win_dir / "Fonts"
     try:
@@ -730,28 +740,43 @@ def install_win32_compat(force: bool = False) -> bool:
         "mouse": {},
     }
 
-    # On headless Linux without X11 DISPLAY, pynput/pyautogui raise ImportError/Xlib errors on import.
-    if not os.environ.get("DISPLAY"):
-        if "pynput" not in sys.modules:
-            stub_specs["pynput"] = {}
-            stub_specs["pynput.keyboard"] = {
-                "Controller": _NoOpCallable("pynput.keyboard.Controller"),
-                "Key": _NoOpCallable("pynput.keyboard.Key"),
-                "KeyCode": _NoOpCallable("pynput.keyboard.KeyCode"),
-                "Listener": _NoOpCallable("pynput.keyboard.Listener"),
-            }
-            stub_specs["pynput.mouse"] = {
-                "Controller": _NoOpCallable("pynput.mouse.Controller"),
-                "Button": _NoOpCallable("pynput.mouse.Button"),
-                "Listener": _NoOpCallable("pynput.mouse.Listener"),
-            }
-        if "pyautogui" not in sys.modules:
-            stub_specs["pyautogui"] = {
-                "size": lambda: (1920, 1080),
-                "position": lambda: (0, 0),
-                "FAILSAFE": False,
-                "PAUSE": 0,
-            }
+    # Stub pynput/pyautogui/pyperclip/GUI helpers when DISPLAY is absent OR package is not installed
+    no_display = not os.environ.get("DISPLAY")
+    if (no_display or importlib.util.find_spec("pynput") is None) and "pynput" not in sys.modules:
+        stub_specs["pynput"] = {}
+        stub_specs["pynput.keyboard"] = {
+            "Controller": _NoOpCallable("pynput.keyboard.Controller"),
+            "Key": _NoOpCallable("pynput.keyboard.Key"),
+            "KeyCode": _NoOpCallable("pynput.keyboard.KeyCode"),
+            "Listener": _NoOpCallable("pynput.keyboard.Listener"),
+        }
+        stub_specs["pynput.mouse"] = {
+            "Controller": _NoOpCallable("pynput.mouse.Controller"),
+            "Button": _NoOpCallable("pynput.mouse.Button"),
+            "Listener": _NoOpCallable("pynput.mouse.Listener"),
+        }
+    if (no_display or importlib.util.find_spec("pyautogui") is None) and "pyautogui" not in sys.modules:
+        stub_specs["pyautogui"] = {
+            "size": lambda: (1920, 1080),
+            "position": lambda: (0, 0),
+            "FAILSAFE": False,
+            "PAUSE": 0,
+        }
+    if importlib.util.find_spec("pyperclip") is None and "pyperclip" not in sys.modules:
+        stub_specs["pyperclip"] = {
+            "copy": lambda _text="": None,
+            "paste": lambda: "",
+        }
+    if importlib.util.find_spec("shiboken6") is None and "shiboken6" not in sys.modules:
+        stub_specs["shiboken6"] = {"isValid": lambda _obj=None: False}
+    if importlib.util.find_spec("qframelesswindow") is None and "qframelesswindow" not in sys.modules:
+        stub_specs["qframelesswindow"] = {}
+        stub_specs["qframelesswindow.titlebar"] = {}
+        stub_specs["qframelesswindow.titlebar.title_bar_buttons"] = {
+            "MinimizeButton": _DummyQWidget,
+            "MaximizeButton": _DummyQWidget,
+            "CloseButton": _DummyQWidget,
+        }
 
     for mod_name, attrs in stub_specs.items():
         if mod_name not in sys.modules:

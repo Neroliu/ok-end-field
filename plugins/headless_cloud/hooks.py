@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from plugins.headless_cloud import ServerMaintenanceError
@@ -99,11 +100,39 @@ def install_hooks(
     on_browser_created: Callable[[HeadlessBrowserCaptureMethod], None] | None = None,
     capture_getter: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None,
     browser_exit_event: Any = None,
+    logs_dir: str | Path | None = None,
 ) -> dict[str, bool]:
     """Install all zero-invasion runtime hooks into ok-script and ok-end-field."""
     global _ACTIVE, _ACTIVE_CAPTURE_GETTER
     _ACTIVE_CAPTURE_GETTER = capture_getter
     installed: dict[str, bool] = {}
+
+    # 0. Redirect ok-script logger file paths (logs / logs/*) into logs_dir instead of repo_dir
+    if logs_dir is not None:
+        try:
+            import ok.util.logger as ok_logger
+
+            orig_get_rel = getattr(ok_logger, "get_relative_path", None)
+            if callable(orig_get_rel):
+                target_logs_dir = Path(logs_dir).resolve()
+
+                def _redirected_logger_path(*paths: Any) -> str:
+                    joined = "/".join(str(p).replace("\\", "/").strip("/") for p in paths if str(p))
+                    if joined == "logs":
+                        target_logs_dir.mkdir(parents=True, exist_ok=True)
+                        return str(target_logs_dir)
+                    if joined.startswith("logs/"):
+                        rel = joined[len("logs/"):]
+                        out = target_logs_dir / rel
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        return str(out)
+                    return orig_get_rel(*paths)
+
+                _patch(ok_logger, "get_relative_path", _redirected_logger_path)
+                installed["ok_logger_path"] = True
+        except Exception as e:
+            logger.debug("Skipping ok.util.logger path hook: %s", e)
+            installed["ok_logger_path"] = False
 
     # 1. Linux process mutex, shortcut, and screenshot font guards in ok-script
     if sys.platform != "win32":
@@ -408,6 +437,51 @@ def install_hooks(
         logger.debug("Skipping TopmostMixin hook: %s", e)
         installed["ef_topmost"] = False
 
+    # 6b. In-game OCR maintenance detection hook
+    if maintenance_checker is not None:
+        ocr_cls = None
+        for mod_path in ("ok.ocr.OCR", "ok.task.task"):
+            try:
+                mod = __import__(mod_path, fromlist=["OCR"])
+                cand = getattr(mod, "OCR", None)
+                if cand is not None and callable(getattr(cand, "ocr", None)):
+                    ocr_cls = cand
+                    break
+            except Exception:
+                continue
+        if ocr_cls is not None:
+            try:
+                orig_ocr = _ORIGINALS.get((ocr_cls, "ocr"), ocr_cls.ocr)
+
+                def _maintenance_aware_ocr(self_ocr: Any, *args: Any, **kwargs: Any) -> Any:
+                    boxes = orig_ocr(self_ocr, *args, **kwargs)
+                    if boxes:
+                        try:
+                            detail = maintenance_checker(boxes, self_ocr)
+                        except Exception as check_err:
+                            logger.debug("OCR maintenance_checker error: %s", check_err)
+                            detail = None
+                        if detail:
+                            err = ServerMaintenanceError(
+                                "检测到游戏内服务器维护提示",
+                                detail=str(detail),
+                            )
+                            if on_maintenance is not None:
+                                try:
+                                    on_maintenance(err)
+                                except Exception as cb_err:
+                                    logger.debug("on_maintenance callback error: %s", cb_err)
+                            raise err
+                    return boxes
+
+                _patch(ocr_cls, "ocr", _maintenance_aware_ocr)
+                installed["ocr_maintenance"] = True
+            except Exception as e:
+                logger.debug("Skipping OCR maintenance hook: %s", e)
+                installed["ocr_maintenance"] = False
+        else:
+            installed["ocr_maintenance"] = False
+
     # 7. Optional rate-limited LLM Vision fallback on required FindFeature.wait_feature timeout
     if llm_vision_getter is not None:
         try:
@@ -461,15 +535,25 @@ def install_hooks(
                         try:
                             cap = _get_active_capture()
                             if cap is not None and cap.connected():
-                                shot = cap.capture_jpeg(quality=85)
-                                if shot:
-                                    res = vision.locate_by_prompt(feature, shot, label=f"fallback:{feature}")
-                                    if res.found and res.confidence >= float(getattr(vision, "min_confidence", 0.7)):
-                                        px = int(res.x * cap.width)
-                                        py = int(res.y * cap.height)
-                                        bw = max(20, int(res.width * cap.width))
-                                        bh = max(20, int(res.height * cap.height))
-                                        return Box(max(0, px - bw // 2), max(0, py - bh // 2), bw, bh, confidence=res.confidence, name=feature)
+                                budget_fn = getattr(vision, "try_consume_fallback_budget", None)
+                                if not callable(budget_fn) or budget_fn():
+                                    shot = cap.capture_jpeg(quality=85)
+                                    if shot:
+                                        res = vision.locate_by_prompt(feature, shot, label=f"fallback:{feature}")
+                                        min_conf = float(getattr(vision, "min_confidence", 0.7))
+                                        conf = res.confidence if res.confidence is not None else 0.0
+                                        if res.found and conf >= min_conf:
+                                            pbox = res.to_pixel_box(cap.width, cap.height)
+                                            if pbox is not None:
+                                                px1, py1, px2, py2 = pbox
+                                                return Box(
+                                                    px1,
+                                                    py1,
+                                                    max(1, px2 - px1),
+                                                    max(1, py2 - py1),
+                                                    confidence=conf,
+                                                    name=feature,
+                                                )
                         except Exception as llm_err:
                             logger.debug("LLM fallback locate failed for %s: %s", feature, llm_err)
 
