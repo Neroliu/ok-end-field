@@ -51,6 +51,7 @@ DEFAULT_PLUGIN_SETTINGS: dict[str, Any] = {
         "account_tag": "default",
         "profile_root": "cache/playwright_headless",
         "cdp_url": "",
+        "login_cdp_url": "",
         "navigation_timeout": 60,
         "queue_timeout": 3600,
         "isolate_task_worker": True,
@@ -239,6 +240,11 @@ class PluginSettingsStore:
             data["cloud"]["cdp_url"] = env["OKEF_CDP_URL"].strip()
         elif "CGM_BROWSER_CDP_URL" in env:
             data["cloud"]["cdp_url"] = env["CGM_BROWSER_CDP_URL"].strip()
+        # Honor explicit empty OKEF_LOGIN_CDP_URL="" / CGM_LOGIN_BROWSER_CDP_URL="" to disable dedicated login CDP
+        if "OKEF_LOGIN_CDP_URL" in env:
+            data["cloud"]["login_cdp_url"] = env["OKEF_LOGIN_CDP_URL"].strip()
+        elif "CGM_LOGIN_BROWSER_CDP_URL" in env:
+            data["cloud"]["login_cdp_url"] = env["CGM_LOGIN_BROWSER_CDP_URL"].strip()
         if env.get("OKEF_PROFILE_ROOT"):
             data["cloud"]["profile_root"] = env["OKEF_PROFILE_ROOT"].strip()
         if env.get("OKEF_ACCOUNT_TAG"):
@@ -299,6 +305,8 @@ class PluginSettingsStore:
         if isinstance(cloud_patch, dict):
             if "OKEF_CDP_URL" in env or "CGM_BROWSER_CDP_URL" in env:
                 cloud_patch.pop("cdp_url", None)
+            if "OKEF_LOGIN_CDP_URL" in env or "CGM_LOGIN_BROWSER_CDP_URL" in env:
+                cloud_patch.pop("login_cdp_url", None)
             if env.get("OKEF_ISOLATE_TASK_WORKER") is not None:
                 cloud_patch.pop("isolate_task_worker", None)
             if env.get("OKEF_PROFILE_ROOT"):

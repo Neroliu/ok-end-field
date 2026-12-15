@@ -151,10 +151,18 @@ class HeadlessRuntime:
         self._worker_cloud_status: dict[str, Any] | None = None
         self._ok_instance: Any = None
         self._browser_capture: HeadlessBrowserCaptureMethod | None = None
+        self._login_browser_capture: HeadlessBrowserCaptureMethod | None = None
         self._hooks_installed = False
 
         self.cloud = HypergryphCloudManager(
             capture_getter=lambda: self._browser_capture,
+            settings_getter=self.settings_store.get,
+            llm_vision_getter=lambda: self.llm_vision,
+            logs_dir=self.logs_dir,
+            sessions_dir=self.configs_dir / "cloud_sessions",
+        )
+        self.login_cloud = HypergryphCloudManager(
+            capture_getter=lambda: self._login_browser_capture,
             settings_getter=self.settings_store.get,
             llm_vision_getter=lambda: self.llm_vision,
             logs_dir=self.logs_dir,
@@ -231,12 +239,96 @@ class HeadlessRuntime:
         proc = self._worker_proc
         return proc is not None and proc.poll() is None
 
+    def _effective_login_cdp_url(self) -> str:
+        cloud_cfg = self.settings_store.get().get("cloud") or {}
+        cdp_url = str(cloud_cfg.get("cdp_url") or "").strip()
+        login_cdp_url = str(cloud_cfg.get("login_cdp_url") or "").strip()
+        if login_cdp_url and login_cdp_url != cdp_url:
+            return login_cdp_url
+        return ""
+
+    def has_dedicated_login_browser(self) -> bool:
+        return bool(self._effective_login_cdp_url())
+
+    def get_login_cloud(self) -> HypergryphCloudManager:
+        return self.login_cloud if self.has_dedicated_login_browser() else self.cloud
+
+    def get_login_capture(self) -> HeadlessBrowserCaptureMethod | None:
+        return self._login_browser_capture if self.has_dedicated_login_browser() else self._browser_capture
+
+    @staticmethod
+    def _build_browser_cfg(
+        cloud_cfg: dict[str, Any],
+        *,
+        account_tag: str,
+        cdp_url: str,
+    ) -> dict[str, Any]:
+        res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
+        if int(res[0]) < 1600 or int(res[1]) < 900:
+            res = (1920, 1080)
+        return {
+            "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
+            "resolution": (int(res[0]), int(res[1])),
+            "headless": bool(cloud_cfg.get("headless", True)),
+            "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
+            "capture": cloud_cfg.get("capture") or "webrtc",
+            "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
+            "account_tag": account_tag,
+            "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
+            "cdp_url": cdp_url,
+            "executable_path": cloud_cfg.get("executable_path") or "",
+            "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
+            "args": list(cloud_cfg.get("extra_args") or []),
+            "navigation_timeout": int(cloud_cfg.get("navigation_timeout", 60)),
+        }
+
+    def ensure_login_browser_started(
+        self,
+        account_tag: str | None = None,
+        *,
+        persist_tag: bool = False,
+    ) -> dict[str, Any]:
+        login_cdp_url = self._effective_login_cdp_url()
+        if not login_cdp_url:
+            return self.ensure_browser_started(account_tag=account_tag, persist_tag=persist_tag, purpose="task")
+
+        self.bootstrap()
+        self.login_cloud.reset_maintenance()
+        settings = self.settings_store.get()
+        cloud_cfg = settings.get("cloud") or {}
+        effective_tag = sanitize_account_tag(account_tag or cloud_cfg.get("account_tag") or "default")
+
+        if self._login_browser_capture is not None:
+            cur_tag = sanitize_account_tag(getattr(self._login_browser_capture, "account_tag", "default"))
+            cur_cdp = str(getattr(self._login_browser_capture, "cdp_url", "") or "").strip()
+            if self._login_browser_capture.connected() and cur_tag == effective_tag and cur_cdp == login_cdp_url:
+                return self.login_cloud.inspect_state()
+            logger.info(
+                "Resetting login browser capture (connected=%s, tag=%s->%s, cdp=%s->%s)",
+                self._login_browser_capture.connected(),
+                cur_tag,
+                effective_tag,
+                bool(cur_cdp),
+                bool(login_cdp_url),
+            )
+            self.stop_login_browser()
+
+        browser_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url=login_cdp_url)
+        self._login_browser_capture = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
+        self._login_browser_capture.start_browser()
+        return self.login_cloud.inspect_state()
+
     def ensure_browser_started(
         self,
         account_tag: str | None = None,
         *,
         persist_tag: bool = True,
+        purpose: str = "task",
     ) -> dict[str, Any]:
+        norm_purpose = str(purpose or "task").strip().lower()
+        if norm_purpose == "login" and self.has_dedicated_login_browser():
+            return self.ensure_login_browser_started(account_tag=account_tag, persist_tag=False)
+
         if self._is_worker_proc_alive():
             raise RuntimeError("任务正在隔离进程中运行，请等待任务完成或先停止任务再操作浏览器")
         self.bootstrap()
@@ -262,7 +354,7 @@ class HeadlessRuntime:
                 bool(cur_cdp),
                 bool(effective_cdp),
             )
-            self.stop_browser()
+            self.stop_browser(purpose="task")
 
         if self._ok_instance is not None:
             dm = self._ok_instance.device_manager
@@ -275,24 +367,7 @@ class HeadlessRuntime:
             if isinstance(dm.capture_method, HeadlessBrowserCaptureMethod):
                 self._browser_capture = dm.capture_method
         else:
-            res = tuple(cloud_cfg.get("resolution") or (1920, 1080))
-            if int(res[0]) < 1600 or int(res[1]) < 900:
-                res = (1920, 1080)
-            browser_cfg = {
-                "url": cloud_cfg.get("url") or DEFAULT_CLOUD_URL,
-                "resolution": (int(res[0]), int(res[1])),
-                "headless": bool(cloud_cfg.get("headless", True)),
-                "mute_audio": bool(cloud_cfg.get("mute_audio", True)),
-                "capture": cloud_cfg.get("capture") or "webrtc",
-                "fake_pointer_lock": bool(cloud_cfg.get("fake_pointer_lock", True)),
-                "account_tag": effective_tag,
-                "profile_root": cloud_cfg.get("profile_root") or "cache/playwright_headless",
-                "cdp_url": effective_cdp,
-                "executable_path": cloud_cfg.get("executable_path") or "",
-                "channels": list(cloud_cfg.get("channels") or ["msedge", "chrome", "chromium"]),
-                "args": list(cloud_cfg.get("extra_args") or []),
-                "navigation_timeout": int(cloud_cfg.get("navigation_timeout", 60)),
-            }
+            browser_cfg = self._build_browser_cfg(cloud_cfg, account_tag=effective_tag, cdp_url=effective_cdp)
             self._browser_capture = HeadlessBrowserCaptureMethod(browser_cfg, self.exit_event)
             self._browser_capture.start_browser()
 
@@ -332,7 +407,15 @@ class HeadlessRuntime:
             self._trim_process_memory()
             logger.info("Released in-process OK-EF runtime to reclaim memory.")
 
-    def stop_browser(self) -> None:
+    def stop_login_browser(self) -> None:
+        if self._login_browser_capture is not None:
+            try:
+                self._login_browser_capture.close()
+            except Exception as e:
+                logger.debug("Error closing login browser capture: %s", e)
+            self._login_browser_capture = None
+
+    def _stop_task_browser(self) -> None:
         if self._browser_capture is not None:
             try:
                 self._browser_capture.close()
@@ -348,10 +431,28 @@ class HeadlessRuntime:
                     pass
                 dm.capture_method = None
 
-    def restart_browser(self) -> dict[str, Any]:
+    def stop_browser(self, *, purpose: str = "all") -> None:
+        norm_purpose = str(purpose or "all").strip().lower()
+        if norm_purpose == "login":
+            if self.has_dedicated_login_browser() or self._login_browser_capture is not None:
+                self.stop_login_browser()
+            elif not self.task_status.get("running") and not self._is_worker_proc_alive():
+                self._stop_task_browser()
+            return
+        if norm_purpose == "task":
+            self._stop_task_browser()
+            return
+        self._stop_task_browser()
+        self.stop_login_browser()
+
+    def restart_browser(self, *, purpose: str = "task") -> dict[str, Any]:
+        norm_purpose = str(purpose or "task").strip().lower()
+        if norm_purpose == "login" and self.has_dedicated_login_browser():
+            self.stop_login_browser()
+            return self.ensure_login_browser_started()
         self.stop_tasks()
-        self.stop_browser()
-        return self.ensure_browser_started()
+        self.stop_browser(purpose="task")
+        return self.ensure_browser_started(purpose="task")
 
     def ensure_ok_initialized(self) -> Any:
         """Lazily initialize ok-end-field's OK engine using a zero-invasion runtime config copy."""
@@ -398,7 +499,7 @@ class HeadlessRuntime:
         self._stop_ok_executor()
         mcfg = self.settings_store.get().get("maintenance") or {}
         if mcfg.get("auto_exit", True):
-            self.stop_browser()
+            self.stop_browser(purpose="task")
 
         screenshot_path = err.screenshot_path or (self.cloud.maintenance_info or {}).get("screenshot_path", "")
         notify_res = self.notifier.notify(
@@ -522,7 +623,10 @@ class HeadlessRuntime:
             self._sync_worker_status()
         return dict(self.task_status)
 
-    def get_cloud_status(self, *, live: bool = False) -> dict[str, Any]:
+    def get_cloud_status(self, *, live: bool = False, purpose: str = "task") -> dict[str, Any]:
+        norm_purpose = str(purpose or "task").strip().lower()
+        if norm_purpose == "login" and self.has_dedicated_login_browser():
+            return self.login_cloud.inspect_state() if live else self.login_cloud.get_status()
         if self._is_worker_proc_alive():
             self._sync_worker_status()
             if isinstance(self._worker_cloud_status, dict):
@@ -603,7 +707,7 @@ class HeadlessRuntime:
         tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
         if self._browser_capture is not None:
             logger.info("Closing server browser before handing off profile '%s' to isolated worker...", tag)
-            self.stop_browser()
+            self.stop_browser(purpose="task")
         if self._ok_instance is not None:
             self.shutdown_ok()
 
@@ -883,7 +987,7 @@ class HeadlessRuntime:
             if preview_thread is not None and preview_thread.is_alive():
                 preview_thread.join(timeout=2.0)
             if exit_browser_after:
-                self.stop_browser()
+                self.stop_browser(purpose="task")
                 self.shutdown_ok()
             self.task_status.update(
                 {
@@ -1037,11 +1141,13 @@ class HeadlessRuntime:
 
     def operator_call(self, method: str, params: dict[str, Any] | None = None) -> tuple[bool, str, Any]:
         p = params or {}
+        purpose = str(p.get("purpose", "task") or "task").strip().lower()
         if method == "check_maintenance":
-            excerpt = self.cloud.check_web_maintenance(confirm=bool(p.get("confirm", False)))
+            target_cloud = self.get_login_cloud() if purpose == "login" else self.cloud
+            excerpt = target_cloud.check_web_maintenance(confirm=bool(p.get("confirm", False)))
             return True, "ok", {"is_maintenance": bool(excerpt), "detail": excerpt or ""}
 
-        cap = self._browser_capture
+        cap = self.get_login_capture() if purpose == "login" else self._browser_capture
         if cap is None or not cap.connected():
             return False, "无头浏览器尚未启动", None
 
@@ -1161,6 +1267,8 @@ class HeadlessRuntime:
             "worker_isolated": self._should_isolate_task_worker(),
             "worker_pid": self._worker_proc.pid if (worker_alive and self._worker_proc is not None) else None,
             "cloud": self.get_cloud_status(live=False),
+            "login_browser_dedicated": self.has_dedicated_login_browser(),
+            "login_cloud": self.get_login_cloud().get_status(),
             "task": self.get_task_status(),
             "llm_vision_enabled": self.llm_vision.enabled,
             "llm_vision_model": self.llm_vision.model,
