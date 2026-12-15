@@ -43,7 +43,11 @@ from plugins.headless_cloud.config_overlay import (
     PluginSettingsStore,
     build_headless_ok_config,
 )
-from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod, sanitize_account_tag
+from plugins.headless_cloud.headless_browser import (
+    HeadlessBrowserCaptureMethod,
+    ensure_loopback_no_proxy,
+    sanitize_account_tag,
+)
 from plugins.headless_cloud.hooks import (
     install_hooks,
     install_non_gui_upstream_patches,
@@ -742,6 +746,9 @@ class HeadlessRuntime:
         for cls_name, _ in task_pairs:
             cmd.extend(["--task", str(cls_name)])
 
+        worker_env = dict(os.environ)
+        ensure_loopback_no_proxy(worker_env)
+
         exit_code = EXIT_ERROR
         try:
             proc = subprocess.Popen(
@@ -753,6 +760,7 @@ class HeadlessRuntime:
                 errors="replace",
                 bufsize=1,
                 cwd=str(self.repo_root),
+                env=worker_env,
             )
             self._worker_proc = proc
             if proc.stdout is not None:
@@ -1027,9 +1035,16 @@ class HeadlessRuntime:
                 wrapped_run = False
 
         try:
-            started = ok_inst.headless_app.start_controller.do_start(task_obj, exit_after=False)
+            sc = ok_inst.headless_app.start_controller
+            try:
+                sc._last_headless_device_error = ""
+            except Exception:
+                pass
+            started = sc.do_start(task_obj, exit_after=False)
             if not started:
-                raise RuntimeError(f"Start task failed: {getattr(task_obj, 'name', task_selector)}")
+                detail = str(getattr(sc, "_last_headless_device_error", "") or "").strip()
+                base_msg = f"Start task failed: {getattr(task_obj, 'name', task_selector)}"
+                raise RuntimeError(f"{base_msg}: {detail}" if detail else base_msg)
 
             executor = ok_inst.task_executor
             while not self.exit_event.is_set() and not self._task_stop_event.is_set():

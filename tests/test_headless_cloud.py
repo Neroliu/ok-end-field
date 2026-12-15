@@ -773,3 +773,189 @@ def test_single_browser_fallback_when_login_cdp_empty(tmp_path: Path, monkeypatc
     rt.task_status["running"] = False
     rt.stop_browser(purpose="login")
     assert cap.closed_count == 1 and rt._browser_capture is None
+
+
+def test_hook_signatures_topmost_no_proxy_and_cdp_diagnostics(tmp_path: Path, monkeypatch):
+    import asyncio
+    from plugins.headless_cloud.headless_browser import (
+        CaptureException,
+        HeadlessBrowserCaptureMethod,
+        ensure_loopback_no_proxy,
+    )
+    from plugins.headless_cloud.win32_compat import posix_check_mutex, release_posix_mutex
+
+    # 1. posix_check_mutex matches ok.util.process.check_mutex(wait_time=5, kill_wait_time=3, gui=False)
+    lock_file = tmp_path / "mutex.lock"
+    release_posix_mutex()
+    try:
+        assert posix_check_mutex(wait_time=2, kill_wait_time=1, gui=True, lock_path=lock_file) is True
+        assert posix_check_mutex(5, 3, False, lock_file) is True
+    finally:
+        release_posix_mutex()
+
+    # 2. ensure_loopback_no_proxy injects loopback hosts whenever HTTP/HTTPS/ALL_PROXY is present
+    env_no_proxy: dict[str, str] = {}
+    ensure_loopback_no_proxy(env_no_proxy)
+    assert "NO_PROXY" not in env_no_proxy
+
+    env_with_all_proxy = {"ALL_PROXY": "socks5://10.0.0.1:1080", "NO_PROXY": "corp.local"}
+    ensure_loopback_no_proxy(env_with_all_proxy)
+    for host in ("corp.local", "127.0.0.1", "localhost", "::1"):
+        assert host in env_with_all_proxy["NO_PROXY"].split(",")
+        assert host in env_with_all_proxy["no_proxy"].split(",")
+
+    # 3. TopmostMixin real methods are patched cleanly by install_hooks()
+    try:
+        res = install_hooks(capture_getter=lambda: _FakeCapture())
+        assert res["ef_topmost"] is True
+        from src.core.base_mixin.topmost_mixin import TopmostMixin
+
+        tm = TopmostMixin.__new__(TopmostMixin)
+        assert tm._is_topmost_enabled() is False
+        assert tm.start_topmost_monitor() is None
+    finally:
+        uninstall_hooks()
+
+    # 4. HeadlessBrowserCaptureMethod: dead loop raises & CDP error preserves cdp_url + both attempts
+    cap = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9222"}, exit_event=None)
+    try:
+        calls = 0
+
+        async def _fail_launch():
+            nonlocal calls
+            calls += 1
+            raise RuntimeError(f"ws refused #{calls}")
+
+        cap._launch_browser_async = _fail_launch  # type: ignore[method-assign]
+        try:
+            cap.run_in_loop(cap._launch_with_recovery_async(), timeout=5.0)
+            raise AssertionError("Expected CaptureException")
+        except CaptureException as exc:
+            msg = str(exc)
+            assert "http://127.0.0.1:9222" in msg
+            assert "ws refused #1" in msg
+            assert "ws refused #2" in msg
+    finally:
+        cap.close()
+
+    # After close(), loop is stopped -> start_browser() must raise CaptureException (not silently return None)
+    try:
+        cap.start_browser()
+        raise AssertionError("Expected CaptureException on stopped loop")
+    except CaptureException as exc:
+        assert "event loop is not running" in str(exc)
+
+    # 5. StartController device error detail is surfaced by _execute_single_ok_task when do_start() returns False
+    rt = HeadlessRuntime(configs_dir=tmp_path / "cfg_err", logs_dir=tmp_path / "log_err")
+
+    class _FailStartController:
+        _last_headless_device_error = ""
+
+        def do_start(self, _task_obj, exit_after=False):
+            self._last_headless_device_error = "Headless browser start failed: ECONNREFUSED 127.0.0.1:9222"
+            return False
+
+    class _FailOk:
+        class headless_app:
+            start_controller = _FailStartController()
+
+        class task_executor:
+            current_task = None
+
+        def get_task(self, _sel):
+            return type("T", (), {"name": "DailyTask", "enabled": False})(), False
+
+    try:
+        rt._execute_single_ok_task(_FailOk(), "DailyTask")
+        raise AssertionError("Expected RuntimeError with device error detail")
+    except RuntimeError as exc:
+        assert "ECONNREFUSED 127.0.0.1:9222" in str(exc)
+
+    # 6. Empty/closed/internal pages over CDP trigger new_page() instead of attaching to a closed/devtools tab
+    class _FakePage:
+        def __init__(self, url: str, closed: bool = False):
+            self.url = url
+            self._closed = closed
+            self.goto_urls: list[str] = []
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def on(self, _evt: str, _fn: Any) -> None:
+            pass
+
+        async def set_viewport_size(self, _vp: dict[str, int]) -> None:
+            pass
+
+        async def goto(self, url: str, **_kw: Any) -> None:
+            self.goto_urls.append(url)
+            self.url = url
+
+        async def evaluate(self, _script: str) -> bool:
+            return True
+
+        async def close(self) -> None:
+            self._closed = True
+
+    class _FakeCdpSession:
+        async def send(self, method: str, _params: Any = None) -> dict[str, Any]:
+            if method == "Page.addScriptToEvaluateOnNewDocument":
+                return {"identifier": "1"}
+            return {}
+
+        async def detach(self) -> None:
+            pass
+
+    fresh_page = _FakePage("about:blank", closed=False)
+
+    class _FakeContext:
+        def __init__(self):
+            self.pages = [
+                _FakePage("https://old.example", closed=True),
+                _FakePage("devtools://devtools/bundled/inspector.html", closed=False),
+            ]
+            self.new_page_calls = 0
+
+        async def new_page(self):
+            self.new_page_calls += 1
+            self.pages.append(fresh_page)
+            return fresh_page
+
+        async def new_cdp_session(self, _page):
+            return _FakeCdpSession()
+
+    fake_ctx = _FakeContext()
+
+    class _FakeChromium:
+        async def connect_over_cdp(self, _url: str):
+            return type("B", (), {"contexts": [fake_ctx]})()
+
+    class _FakePlaywright:
+        chromium = _FakeChromium()
+
+        async def stop(self) -> None:
+            pass
+
+    class _FakePlaywrightStarter:
+        async def start(self):
+            return _FakePlaywright()
+
+    import sys
+    import types
+
+    fake_pw_mod = types.ModuleType("playwright.async_api")
+    fake_pw_mod.async_playwright = lambda: _FakePlaywrightStarter()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", types.ModuleType("playwright"))
+    monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_mod)
+
+    cap2 = HeadlessBrowserCaptureMethod(
+        {"cdp_url": "http://127.0.0.1:9222", "capture": "screenshot"},
+        exit_event=None,
+    )
+    try:
+        cap2.start_browser()
+        assert fake_ctx.new_page_calls == 1
+        assert cap2.page is fresh_page
+        assert fresh_page.goto_urls == ["https://endfield.hypergryph.com/cloud"]
+    finally:
+        cap2.close()

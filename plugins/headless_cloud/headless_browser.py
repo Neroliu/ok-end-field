@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, MutableMapping
 from urllib.parse import urlsplit
 
 logger = logging.getLogger("headless_cloud.browser")
@@ -138,6 +138,27 @@ def sanitize_account_tag(account_tag: str) -> str:
 
 def resolve_profile_dir(profile_root: str | Path, account_tag: str) -> Path:
     return Path(profile_root) / sanitize_account_tag(account_tag)
+
+
+_LOOPBACK_NO_PROXY_HOSTS = ("127.0.0.1", "localhost", "::1")
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def ensure_loopback_no_proxy(env: MutableMapping[str, str] | None = None) -> None:
+    """Ensure loopback hosts bypass HTTP/HTTPS/ALL_PROXY so local CDP attach never routes via proxy."""
+    target = os.environ if env is None else env
+    if not any((target.get(k) or "").strip() for k in _PROXY_ENV_KEYS):
+        return
+    existing_raw = (target.get("NO_PROXY") or target.get("no_proxy") or "").strip()
+    entries = [item.strip() for item in existing_raw.split(",") if item.strip()]
+    lower_set = {item.lower() for item in entries}
+    for host in _LOOPBACK_NO_PROXY_HOSTS:
+        if host not in lower_set:
+            entries.append(host)
+            lower_set.add(host)
+    merged = ",".join(entries)
+    target["NO_PROXY"] = merged
+    target["no_proxy"] = merged
 
 
 def build_chromium_launch_args(
@@ -337,7 +358,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     def start_browser(self) -> None:
         if self.connected():
             return
+        if not self.loop.is_running():
+            raise CaptureException("Playwright background event loop is not running; cannot start browser.")
         self.run_in_loop(self._start_browser_async())
+        if not self.connected():
+            raise CaptureException("Browser started without an active connected page.")
 
     async def _start_browser_async(self) -> None:
         try:
@@ -354,7 +379,13 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 logger.warning("Initial CDP browser attach failed (%s); retrying once...", first_err)
                 await self._close_async()
                 await asyncio.sleep(0.5)
-                await self._launch_browser_async()
+                try:
+                    await self._launch_browser_async()
+                except Exception as retry_err:
+                    raise CaptureException(
+                        f"Failed to connect to Chromium over CDP ({self.cdp_url}): {retry_err} "
+                        f"(initial attempt: {first_err})"
+                    ) from retry_err
             return
         try:
             await self._launch_browser_async()
@@ -366,7 +397,12 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             await self._close_async()
             kill_stale_browser_processes(self.profile_dir)
             clean_profile_locks(self.profile_dir)
-            await self._launch_browser_async()
+            try:
+                await self._launch_browser_async()
+            except Exception as retry_err:
+                raise CaptureException(
+                    f"Failed to launch Chromium browser: {retry_err} (initial attempt: {first_err})"
+                ) from retry_err
 
     async def _launch_browser_async(self) -> None:
         from playwright.async_api import async_playwright
@@ -374,6 +410,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         # Clean up any stale prior connection before creating a fresh Playwright instance
         if self.playwright is not None or self.browser is not None or self.page is not None:
             await self._close_async()
+
+        if self.cdp_url:
+            ensure_loopback_no_proxy()
 
         self.playwright = await async_playwright().start()
         self._loopback_origins = set()
@@ -478,9 +517,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         await asyncio.sleep(0.1)
         url = self.config.get("url") or "https://endfield.hypergryph.com/cloud"
 
-        # Select or create primary page
-        self.page = self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
-        for extra_page in list(self.browser.pages):
+        # Select an open, non-internal primary page or create a fresh one
+        open_pages = [p for p in list(self.browser.pages) if not p.is_closed()]
+        normal_pages = [
+            p
+            for p in open_pages
+            if not str(getattr(p, "url", "") or "").lower().startswith(("chrome://", "devtools://", "chrome-extension://"))
+        ]
+        self.page = normal_pages[0] if normal_pages else await self.browser.new_page()
+        for extra_page in list(normal_pages):
             if extra_page is not self.page:
                 try:
                     await extra_page.close()

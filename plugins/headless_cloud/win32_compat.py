@@ -505,8 +505,16 @@ def _ensure_wintypes() -> None:
     sys.modules["ctypes.wintypes"] = wintypes
 
 
-def posix_check_mutex(gui: bool = False, lock_path: str | Path | None = None) -> bool:
+def posix_check_mutex(
+    wait_time: float = 5,
+    kill_wait_time: float = 3,
+    gui: bool = False,
+    lock_path: str | Path | None = None,
+    *_args: Any,
+    **_kwargs: Any,
+) -> bool:
     """POSIX flock replacement for ok.util.process.check_mutex on non-Windows."""
+    _ = (wait_time, kill_wait_time, gui)
     global _LOCK_FD
     if _LOCK_FD is not None:
         return True

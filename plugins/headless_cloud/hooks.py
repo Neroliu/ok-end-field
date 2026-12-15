@@ -247,10 +247,20 @@ def install_hooks(
         def _headless_check_device_error(self_sc: Any) -> Any:
             from ok import og
 
+            self_sc._last_headless_device_error = ""
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
             if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
-                cm.start_browser()
-            return orig_check_device_error(self_sc)
+                try:
+                    cm.start_browser()
+                except Exception as start_err:
+                    msg = f"Headless browser start failed: {start_err}"
+                    self_sc._last_headless_device_error = msg
+                    logger.error(msg)
+                    return msg
+            err = orig_check_device_error(self_sc)
+            if err:
+                self_sc._last_headless_device_error = str(err)
+            return err
 
         _patch(StartController, "check_device_error", _headless_check_device_error)
         installed["start_controller"] = True
@@ -429,7 +439,18 @@ def install_hooks(
     try:
         from src.core.base_mixin.topmost_mixin import TopmostMixin
 
-        for attr in ("ensure_topmost", "restore_topmost", "set_topmost"):
+        for attr in (
+            "start_topmost_monitor",
+            "stop_topmost_monitor",
+            "pause_topmost_monitor",
+            "resume_topmost_monitor",
+            "_topmost_check_foreground",
+            "_reapply_modified",
+            "_restore_all_modified",
+        ):
+            if hasattr(TopmostMixin, attr):
+                _patch(TopmostMixin, attr, lambda self_tm, *a, **kw: None)
+        for attr in ("_is_topmost_enabled", "ensure_topmost", "restore_topmost", "set_topmost"):
             if hasattr(TopmostMixin, attr):
                 _patch(TopmostMixin, attr, lambda self_tm, *a, **kw: False)
         installed["ef_topmost"] = True
