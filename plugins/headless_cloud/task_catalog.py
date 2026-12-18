@@ -22,7 +22,13 @@ logger = logging.getLogger("headless_cloud.task_catalog")
 _FALLBACK_ZH: dict[str, str] = {
     "Daily Task": "日常任务",
     "DailyTask": "日常任务",
+    "ActivityRewardTask": "活动奖励",
+    "DiagnosisTask": "诊断任务",
     "Exit After Task": "任务完成后退出",
+    "Exit the Game and the App after Successfully Executing the Task": "任务成功执行后退出游戏与本程序",
+    "_enabled": "启用",
+    "valley4": "四号谷地",
+    "wuling": "武陵",
     "Basic Options": "基本设置",
     "Game Hotkey Config": "游戏快捷键配置",
     "Battle Config": "全局战斗配置",
@@ -214,6 +220,345 @@ def _infer_field_type(default_val: Any, cfg_type: dict[str, Any] | None) -> str:
     return "str"
 
 
+_UNRESOLVED = object()
+
+
+def _eval_ast_compare(left: Any, op: ast.cmpop, right: Any) -> Any:
+    if isinstance(op, ast.Eq):
+        return left == right
+    if isinstance(op, ast.NotEq):
+        return left != right
+    if isinstance(op, ast.In):
+        return left in right if isinstance(right, (list, tuple, set, dict, str)) else _UNRESOLVED
+    if isinstance(op, ast.NotIn):
+        return left not in right if isinstance(right, (list, tuple, set, dict, str)) else _UNRESOLVED
+    return _UNRESOLVED
+
+
+def _eval_ast_expr(node: ast.AST, env: dict[str, Any], meta: dict[str, Any] | None = None) -> Any:
+    """Safely evaluate pure constant/container/comprehension AST expressions using known class/module env."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp):
+        operand = _eval_ast_expr(node.operand, env, meta)
+        if operand is _UNRESOLVED:
+            return _UNRESOLVED
+        if isinstance(node.op, ast.Not):
+            return not operand
+        if isinstance(node.op, ast.USub) and isinstance(operand, (int, float)):
+            return -operand
+        if isinstance(node.op, ast.UAdd) and isinstance(operand, (int, float)):
+            return +operand
+        return _UNRESOLVED
+    if isinstance(node, ast.Name):
+        return env.get(node.id, _UNRESOLVED)
+    if isinstance(node, ast.Attribute):
+        if isinstance(node.value, ast.Name) and node.value.id == "self":
+            if meta is not None and node.attr in ("default_config", "config_description", "config_type"):
+                return meta[node.attr]
+            return env.get(node.attr, _UNRESOLVED)
+        return _UNRESOLVED
+    if isinstance(node, ast.Subscript):
+        container = _eval_ast_expr(node.value, env, meta)
+        key = _eval_ast_expr(node.slice, env, meta)
+        if container is _UNRESOLVED or key is _UNRESOLVED:
+            return _UNRESOLVED
+        try:
+            return container[key]
+        except Exception:
+            return _UNRESOLVED
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items: list[Any] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                val = _eval_ast_expr(elt.value, env, meta)
+                if not isinstance(val, (list, tuple)):
+                    return _UNRESOLVED
+                items.extend(val)
+            else:
+                val = _eval_ast_expr(elt, env, meta)
+                if val is _UNRESOLVED:
+                    return _UNRESOLVED
+                items.append(val)
+        return list(items) if isinstance(node, ast.List) else tuple(items)
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for kn, vn in zip(node.keys, node.values):
+            if kn is None:
+                spread = _eval_ast_expr(vn, env, meta)
+                if isinstance(spread, dict):
+                    out.update(spread)
+                continue
+            k = _eval_ast_expr(kn, env, meta)
+            v = _eval_ast_expr(vn, env, meta)
+            if k is not _UNRESOLVED and v is not _UNRESOLVED:
+                out[k] = v
+        return out
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_ast_expr(node.left, env, meta)
+        right = _eval_ast_expr(node.right, env, meta)
+        if isinstance(left, str) and isinstance(right, str):
+            return left + right
+        if isinstance(left, list) and isinstance(right, list):
+            return left + right
+        if isinstance(left, tuple) and isinstance(right, tuple):
+            return left + right
+        return _UNRESOLVED
+    if isinstance(node, ast.BoolOp):
+        vals = [_eval_ast_expr(v, env, meta) for v in node.values]
+        if any(v is _UNRESOLVED for v in vals):
+            return _UNRESOLVED
+        if isinstance(node.op, ast.And):
+            return all(vals)
+        if isinstance(node.op, ast.Or):
+            return any(vals)
+        return _UNRESOLVED
+    if isinstance(node, ast.Compare):
+        left = _eval_ast_expr(node.left, env, meta)
+        if left is _UNRESOLVED:
+            return _UNRESOLVED
+        for op, comp in zip(node.ops, node.comparators):
+            right = _eval_ast_expr(comp, env, meta)
+            if right is _UNRESOLVED:
+                return _UNRESOLVED
+            res = _eval_ast_compare(left, op, right)
+            if res is _UNRESOLVED:
+                return _UNRESOLVED
+            if not res:
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.Call):
+        if isinstance(node.func, ast.Name) and len(node.args) == 1 and not node.keywords:
+            arg_val = _eval_ast_expr(node.args[0], env, meta)
+            if arg_val is _UNRESOLVED:
+                return _UNRESOLVED
+            if node.func.id == "list" and isinstance(arg_val, (list, tuple, set, dict)):
+                return list(arg_val)
+            if node.func.id == "tuple" and isinstance(arg_val, (list, tuple, set, dict)):
+                return tuple(arg_val)
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr in ("keys", "values")
+            and not node.args
+            and not node.keywords
+        ):
+            target = _eval_ast_expr(node.func.value, env, meta)
+            if isinstance(target, dict):
+                return list(target.keys()) if node.func.attr == "keys" else list(target.values())
+        return _UNRESOLVED
+    if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if isinstance(gen.target, ast.Name):
+            iterable = _eval_ast_expr(gen.iter, env, meta)
+            if isinstance(iterable, (list, tuple)):
+                result: list[Any] = []
+                for elem in iterable:
+                    sub_env = {**env, gen.target.id: elem}
+                    keep = True
+                    for cond in gen.ifs:
+                        cval = _eval_ast_expr(cond, sub_env, meta)
+                        if cval is _UNRESOLVED:
+                            return _UNRESOLVED
+                        if not cval:
+                            keep = False
+                            break
+                    if keep:
+                        ev = _eval_ast_expr(node.elt, sub_env, meta)
+                        if ev is _UNRESOLVED:
+                            return _UNRESOLVED
+                        result.append(ev)
+                return result
+        return _UNRESOLVED
+    if isinstance(node, ast.DictComp) and len(node.generators) == 1:
+        gen = node.generators[0]
+        if isinstance(gen.target, ast.Name):
+            iterable = _eval_ast_expr(gen.iter, env, meta)
+            if isinstance(iterable, (list, tuple)):
+                dres: dict[Any, Any] = {}
+                for elem in iterable:
+                    sub_env = {**env, gen.target.id: elem}
+                    keep = True
+                    for cond in gen.ifs:
+                        cval = _eval_ast_expr(cond, sub_env, meta)
+                        if cval is _UNRESOLVED:
+                            return _UNRESOLVED
+                        if not cval:
+                            keep = False
+                            break
+                    if keep:
+                        kv = _eval_ast_expr(node.key, sub_env, meta)
+                        vv = _eval_ast_expr(node.value, sub_env, meta)
+                        if kv is not _UNRESOLVED and vv is not _UNRESOLVED:
+                            dres[kv] = vv
+                return dres
+        return _UNRESOLVED
+    return _UNRESOLVED
+
+
+def _bind_loop_target(target: ast.AST, value: Any, env: dict[str, Any]) -> bool:
+    if isinstance(target, ast.Name):
+        env[target.id] = value
+        return True
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (tuple, list)) and len(target.elts) == len(value):
+        for elt, item in zip(target.elts, value):
+            if not _bind_loop_target(elt, item, env):
+                return False
+        return True
+    return False
+
+
+def _apply_end_command_config(meta: dict[str, Any], kwargs: dict[str, Any]) -> None:
+    switch_key = "⭐执行外部命令"
+    enable_desc = kwargs.get("enable_description")
+    if not isinstance(enable_desc, str) or not enable_desc:
+        enable_desc = "是否执行一次外部命令行程序。"
+    cmd_desc = kwargs.get("command_description")
+    if not isinstance(cmd_desc, str) or not cmd_desc:
+        cmd_desc = "需要执行的命令行内容。\n建议：优先绝对路径；路径或参数含空格时按系统 shell 规则加引号。"
+    meta["default_config"].update(
+        {
+            switch_key: False,
+            "外部命令": "",
+            "外部命令起始于": "",
+            "外部命令等待退出": False,
+            "外部命令已运行时跳过": False,
+            "外部命令执行时机": "任务最后",
+        }
+    )
+    meta["config_description"].update(
+        {
+            switch_key: enable_desc,
+            "外部命令": cmd_desc,
+            "外部命令起始于": "可选。设置外部命令的起始目录（工作目录）；留空则使用默认目录。",
+            "外部命令等待退出": "开启后等待外部命令执行完成；关闭则后台启动后立即继续。开启此选项可支持多账户模式。",
+            "外部命令已运行时跳过": "开启后若检测到目标命令已在运行，将跳过本次启动。",
+            "外部命令执行时机": "选择执行时机：任务最开始时最先执行，或任务最后执行。",
+        }
+    )
+    meta["config_type"][switch_key] = {
+        "sub_configs": {
+            True: [
+                "外部命令",
+                "外部命令起始于",
+                "外部命令等待退出",
+                "外部命令已运行时跳过",
+                "外部命令执行时机",
+            ]
+        }
+    }
+    meta["config_type"]["外部命令执行时机"] = {
+        "type": "drop_down",
+        "options": ["任务最开始", "任务最后"],
+    }
+
+
+def _exec_init_stmts(stmts: list[ast.stmt], meta: dict[str, Any], env: dict[str, Any]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            # Skip debug-only config keys (e.g. `if self.debug:`)
+            if (
+                isinstance(stmt.test, ast.Attribute)
+                and isinstance(stmt.test.value, ast.Name)
+                and stmt.test.value.id == "self"
+                and stmt.test.attr == "debug"
+            ):
+                continue
+            continue
+        if isinstance(stmt, ast.For):
+            iterable = _eval_ast_expr(stmt.iter, env, meta)
+            if isinstance(iterable, (list, tuple)):
+                for item in iterable:
+                    loop_env = dict(env)
+                    if _bind_loop_target(stmt.target, item, loop_env):
+                        _exec_init_stmts(stmt.body, meta, loop_env)
+            continue
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            tgt = stmt.targets[0]
+            if isinstance(tgt, ast.Name):
+                val = _eval_ast_expr(stmt.value, env, meta)
+                if val is not _UNRESOLVED:
+                    env[tgt.id] = copy.deepcopy(val) if isinstance(val, (dict, list)) else val
+            elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
+                val = _eval_ast_expr(stmt.value, env, meta)
+                if val is _UNRESOLVED:
+                    continue
+                if tgt.attr in ("name", "description", "group_name"):
+                    if isinstance(val, str) and val:
+                        meta[tgt.attr] = val
+                elif tgt.attr in ("default_config", "config_description", "config_type"):
+                    if isinstance(val, dict):
+                        if tgt.attr == "default_config" and meta[tgt.attr] and set(meta[tgt.attr]).issubset(set(val)):
+                            meta[tgt.attr] = dict(val)
+                        else:
+                            meta[tgt.attr].update(val)
+                else:
+                    env[tgt.attr] = val
+            elif (
+                isinstance(tgt, ast.Subscript)
+                and isinstance(tgt.value, ast.Attribute)
+                and isinstance(tgt.value.value, ast.Name)
+                and tgt.value.value.id == "self"
+                and tgt.value.attr in ("default_config", "config_description", "config_type")
+            ):
+                k = _eval_ast_expr(tgt.slice, env, meta)
+                v = _eval_ast_expr(stmt.value, env, meta)
+                if isinstance(k, str) and v is not _UNRESOLVED:
+                    meta[tgt.value.attr][k] = v
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            if isinstance(call.func, ast.Attribute):
+                # self.default_config.update(...) / self.config_description.update(...) / self.config_type.update(...)
+                if (
+                    call.func.attr == "update"
+                    and isinstance(call.func.value, ast.Attribute)
+                    and isinstance(call.func.value.value, ast.Name)
+                    and call.func.value.value.id == "self"
+                    and call.func.value.attr in ("default_config", "config_description", "config_type")
+                    and call.args
+                ):
+                    arg_val = _eval_ast_expr(call.args[0], env, meta)
+                    if isinstance(arg_val, dict):
+                        for k, v in arg_val.items():
+                            if isinstance(k, str):
+                                meta[call.func.value.attr][k] = v
+                # local_dict.update(...) (e.g. ordered_config.update(self.default_config))
+                elif (
+                    call.func.attr == "update"
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id in env
+                    and isinstance(env[call.func.value.id], dict)
+                    and call.args
+                ):
+                    arg_val = _eval_ast_expr(call.args[0], env, meta)
+                    if isinstance(arg_val, dict):
+                        env[call.func.value.id].update(arg_val)
+                # self.add_exit_after_config()
+                elif (
+                    call.func.attr == "add_exit_after_config"
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "self"
+                ):
+                    meta["default_config"]["Exit After Task"] = False
+                    meta["config_description"]["Exit After Task"] = (
+                        "Exit the Game and the App after Successfully Executing the Task"
+                    )
+                # self.add_end_command_config(...)
+                elif (
+                    call.func.attr == "add_end_command_config"
+                    and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "self"
+                ):
+                    kw_vals: dict[str, Any] = {}
+                    for kw in call.keywords:
+                        if kw.arg:
+                            v = _eval_ast_expr(kw.value, env, meta)
+                            if v is not _UNRESOLVED:
+                                kw_vals[kw.arg] = v
+                    _apply_end_command_config(meta, kw_vals)
+
+
 def _introspect_task_ast(repo_root: Path, module_path: str, class_name: str) -> dict[str, Any]:
     rel = Path(*module_path.split(".")).with_suffix(".py")
     src_path = repo_root / rel
@@ -229,63 +574,43 @@ def _introspect_task_ast(repo_root: Path, module_path: str, class_name: str) -> 
         return meta
     try:
         tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        mod_consts: dict[str, Any] = {}
+        for node in tree.body:
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                val = _eval_ast_expr(node.value, mod_consts)
+                if val is not _UNRESOLVED:
+                    mod_consts[node.target.id] = val
+            elif isinstance(node, ast.Assign):
+                val = _eval_ast_expr(node.value, mod_consts)
+                if val is not _UNRESOLVED:
+                    for t in node.targets:
+                        if isinstance(t, ast.Name):
+                            mod_consts[t.id] = val
+
         for node in tree.body:
             if isinstance(node, ast.ClassDef) and node.name == class_name:
                 # Extract class docstring as fallback description
                 doc = ast.get_docstring(node)
                 if doc:
                     meta["description"] = doc.splitlines()[0].strip()
-                # Collect simple class-level string/list constants for resolution
-                cls_consts: dict[str, Any] = {}
+                # Collect class-level constants (inheriting module-level constants)
+                cls_env: dict[str, Any] = dict(mod_consts)
                 for stmt in node.body:
                     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
-                        val = _safe_literal(stmt.value)
-                        if val is not None:
-                            cls_consts[stmt.target.id] = val
+                        val = _eval_ast_expr(stmt.value, cls_env)
+                        if val is not _UNRESOLVED:
+                            cls_env[stmt.target.id] = val
                     elif isinstance(stmt, ast.Assign):
-                        val = _safe_literal(stmt.value)
-                        if val is not None:
+                        val = _eval_ast_expr(stmt.value, cls_env)
+                        if val is not _UNRESOLVED:
                             for t in stmt.targets:
                                 if isinstance(t, ast.Name):
-                                    cls_consts[t.id] = val
-                # Inspect __init__ for self.name / self.description / self.default_config.update(...)
+                                    cls_env[t.id] = val
+                # Inspect __init__ sequentially for self.name / default_config / config_description / config_type
                 for stmt in node.body:
                     if isinstance(stmt, ast.FunctionDef) and stmt.name == "__init__":
-                        for sub in ast.walk(stmt):
-                            if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
-                                tgt = sub.targets[0]
-                                if isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name) and tgt.value.id == "self":
-                                    if tgt.attr in ("name", "description", "group_name"):
-                                        v = _safe_literal(sub.value)
-                                        if isinstance(v, str) and v:
-                                            meta[tgt.attr] = v
-                                    elif tgt.attr in ("default_config", "config_description", "config_type"):
-                                        v = _safe_literal(sub.value)
-                                        if isinstance(v, dict):
-                                            meta[tgt.attr].update(v)
-                            elif (
-                                isinstance(sub, ast.Call)
-                                and isinstance(sub.func, ast.Attribute)
-                                and sub.func.attr == "update"
-                                and isinstance(sub.func.value, ast.Attribute)
-                                and isinstance(sub.func.value.value, ast.Name)
-                                and sub.func.value.value.id == "self"
-                                and sub.func.value.attr in ("default_config", "config_description", "config_type")
-                                and sub.args
-                            ):
-                                arg = sub.args[0]
-                                if isinstance(arg, ast.Dict):
-                                    for kn, vn in zip(arg.keys, arg.values):
-                                        if kn is None:
-                                            continue
-                                        k = _safe_literal(kn)
-                                        if k is None and isinstance(kn, ast.Attribute) and kn.attr in cls_consts:
-                                            k = cls_consts[kn.attr]
-                                        v = _safe_literal(vn)
-                                        if v is None and isinstance(vn, ast.Attribute) and vn.attr in cls_consts:
-                                            v = cls_consts[vn.attr]
-                                        if isinstance(k, str) and v is not None:
-                                            meta[sub.func.value.attr][k] = v
+                        _exec_init_stmts(stmt.body, meta, cls_env)
+                        break
                 break
     except Exception as e:
         logger.debug("AST introspect failed for %s.%s: %s", module_path, class_name, e)
@@ -403,12 +728,30 @@ class TaskCatalog:
             ftype = _infer_field_type(default_val if default_val is not None else val, raw_type)
             if ftype == "button":
                 continue
-            options: list[Any] = []
-            if isinstance(raw_type, dict) and isinstance(raw_type.get("options"), list):
-                options = [
-                    {"value": opt, "label": self._tr(str(opt))}
-                    for opt in raw_type["options"]
-                ]
+            options: list[dict[str, Any]] = []
+            option_labels: dict[str, str] = {}
+            raw_opts: list[Any] | None = None
+            if isinstance(raw_type, dict):
+                if isinstance(raw_type.get("options"), list):
+                    raw_opts = raw_type["options"]
+                elif isinstance(raw_type.get("options_available"), list):
+                    raw_opts = raw_type["options_available"]
+            if raw_opts is not None:
+                for opt in raw_opts:
+                    if isinstance(opt, Mapping):
+                        opt_val = opt.get("value", opt.get("key", opt.get("id", "")))
+                        raw_lbl = opt.get("label", opt.get("name", opt_val))
+                        opt_lbl = self._tr(str(raw_lbl)) if raw_lbl is not None else self._tr(str(opt_val))
+                    else:
+                        opt_val = opt
+                        opt_lbl = self._tr(str(opt))
+                    safe_val = _json_safe(opt_val)
+                    options.append({"value": safe_val, "label": opt_lbl})
+                    option_labels[str(safe_val)] = opt_lbl
+            if ftype == "drop_down" and not options:
+                ftype = "str"
+            elif ftype == "multi_selection" and not options:
+                ftype = "list"
             _UI_KIND_MAP = {
                 "bool": "boolean",
                 "drop_down": "select",
@@ -430,6 +773,8 @@ class TaskCatalog:
                 "default": _json_safe(default_val),
                 "options": options,
             }
+            if option_labels:
+                field_entry["option_labels"] = option_labels
             if isinstance(raw_type, dict):
                 if "min" in raw_type or "minimum" in raw_type:
                     field_entry["minimum"] = raw_type.get("minimum", raw_type.get("min"))

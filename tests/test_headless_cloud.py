@@ -2344,3 +2344,110 @@ def test_no_false_positive_logged_in_before_auth_commits(tmp_path: Path):
     assert ls_cap["logged_in"] is False
     assert ls_cap["state"] == "need_login"
 
+
+def test_task_catalog_i18n_options_and_ast_schema_regression(tmp_path: Path):
+    """Regression: idle AST introspection & i18n for DailyTask, ActivityRewardTask, and all okef tasks.
+
+    Ensures:
+    1. DailyTask & ActivityRewardTask expose multi_selection + options + option_labels even when ok_inst=None.
+    2. Exit After Task, _enabled, DiagnosisTask, and warehouse options (valley4/wuling) translate to Chinese.
+    3. Zero dict/list-of-dict values across all tasks; raw config keys & values round-trip cleanly on update.
+    4. No empty select/multi_selection fields when dynamic runtime options cannot be statically resolved.
+    """
+    from plugins.headless_cloud.task_catalog import TaskCatalog
+
+    repo_root = Path(__file__).resolve().parent.parent
+    cat = TaskCatalog(repo_root, tmp_path / "configs")
+
+    # 1. DailyTask AST schema
+    daily = cat.get_task_config_detail("DailyTask")
+    assert daily["name"] == "日常任务"
+    daily_fields = {f["key"]: f for f in daily["fields"]}
+    expected_groups = [
+        "帝江号任务",
+        "其他任务",
+        "战斗任务",
+        "奖励任务",
+        "农牧任务",
+        "自动送货任务",
+        "收尾任务",
+    ]
+    assert [f["key"] for f in daily["fields"][:7]] == expected_groups
+    for gkey in expected_groups:
+        fld = daily_fields[gkey]
+        assert fld["type"] == "multi_selection"
+        assert fld["kind"] == "multi_selection"
+        assert fld["options"] and isinstance(fld["option_labels"], dict)
+        assert all(isinstance(o, dict) and "value" in o and "label" in o for o in fld["options"])
+        assert set(fld["option_labels"].keys()) == {str(o["value"]) for o in fld["options"]}
+
+    # DailyTask 其他任务 default excludes 清理基质 & 环境监测, while options still include them
+    other_f = daily_fields["其他任务"]
+    assert "清理基质" not in other_f["default"] and "环境监测" not in other_f["default"]
+    assert "清理基质" in other_f["option_labels"] and "环境监测" in other_f["option_labels"]
+
+    # DailyTask Exit After Task & EndCommandMixin
+    assert "Exit After Task" in daily_fields
+    exit_f = daily_fields["Exit After Task"]
+    assert exit_f["kind"] == "boolean"
+    assert exit_f["label"] == "任务后退出"
+    assert "退出" in exit_f["description"] and not exit_f["description"].isascii()
+    assert "重复测试的次数" not in daily_fields  # debug-only key excluded
+
+    timing_f = daily_fields["外部命令执行时机"]
+    assert timing_f["kind"] == "select"
+    assert timing_f["option_labels"] == {"任务最开始": "任务最开始", "任务最后": "任务最后"}
+
+    # Round-trip save keeps raw runtime keys & values
+    saved = cat.update_task_config("DailyTask", {"Exit After Task": True, "帝江号任务": ["送礼"]})
+    assert saved["config"]["Exit After Task"] is True
+    assert saved["config"]["帝江号任务"] == ["送礼"]
+
+    # 2. ActivityRewardTask AST schema
+    act = cat.get_task_config_detail("ActivityRewardTask")
+    assert act["name"] == "活动奖励"
+    act_f = next(f for f in act["fields"] if f["key"] == "⭐活动奖励")
+    assert act_f["type"] == "multi_selection"
+    assert act_f["kind"] == "multi_selection"
+    assert act_f["default"] == ["周常奖励", "理智补给", "刮刮乐"]
+    assert act_f["option_labels"] == {"周常奖励": "周常奖励", "理智补给": "理智补给", "刮刮乐": "刮刮乐"}
+
+    # 3. WarehouseTransferTask, AutoInteractionTask, DiagnosisTask Chinese labels & option_labels
+    wh = cat.get_task_config_detail("WarehouseTransferTask")
+    wh_fields = {f["key"]: f for f in wh["fields"]}
+    assert wh_fields["发货仓库"]["kind"] == "select"
+    assert wh_fields["发货仓库"]["option_labels"] == {"valley4": "四号谷地", "wuling": "武陵"}
+    assert wh_fields["物品"]["kind"] == "text"  # dynamic runtime options not statically resolved -> no empty select
+
+    auto_int = cat.get_task_config_detail("AutoInteractionTask")
+    en_f = next(f for f in auto_int["fields"] if f["key"] == "_enabled")
+    assert en_f["label"] == "启用"
+
+    diag = cat.get_task_config_detail("DiagnosisTask")
+    assert diag["name"] == "诊断任务"
+
+    # 4. Global sweep across all tasks: no ASCII-only task names or field labels, no dict values, no empty selects
+    for task in cat.list_tasks():
+        assert not task["name"].isascii(), f"Task {task['class_name']} has raw ASCII name: {task['name']!r}"
+        detail = cat.get_task_config_detail(task["class_name"])
+        for f in detail["fields"]:
+            assert not f["label"].isascii(), f"{task['class_name']}.{f['key']} has ASCII label: {f['label']!r}"
+            assert not isinstance(f["value"], dict)
+            if isinstance(f["value"], list):
+                assert not any(isinstance(x, dict) for x in f["value"])
+            if f["kind"] in ("select", "multi_selection"):
+                assert f["options"], f"{task['class_name']}.{f['key']} has empty options for kind={f['kind']}"
+            if f["options"]:
+                assert isinstance(f.get("option_labels"), dict) and len(f["option_labels"]) == len(f["options"])
+
+    # 5. Defensive handling if raw_type["options"] already contains dict items
+    built = cat._build_fields(
+        {"发货仓库": "valley4"},
+        {"发货仓库": "valley4"},
+        {},
+        {"发货仓库": {"type": "drop_down", "options": [{"value": "valley4", "label": "valley4"}]}},
+    )
+    assert built[0]["options"] == [{"value": "valley4", "label": "四号谷地"}]
+    assert built[0]["option_labels"] == {"valley4": "四号谷地"}
+
+
