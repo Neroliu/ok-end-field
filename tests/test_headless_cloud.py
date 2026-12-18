@@ -1492,3 +1492,381 @@ def test_hypergryph_desktop_qr_switch_placeholder_rejection_and_post_routes(tmp_
     assert code_clicks == 200 and clicks_res["success"] is True
     assert (300.0, 200.0, "left") in cap.clicks
     assert (500.0, 150.0, "left") in cap.clicks
+
+
+def test_memory_leak_lifecycle_locks_playwright_teardown_and_trim(tmp_path: Path, monkeypatch):
+    """Regression tests for Phase 2 memory/process/thread leak fixes:
+    (a) Concurrent ensure_login_browser_started + stop_browser lock safety & failed start_browser cleanup
+    (b) _close_async always calls playwright.stop() even when CDP/page hang + fresh-tab replacement + _owns_context + future cancel
+    (c) _launch_browser_async closes prior playwright before restarting
+    (d) stop_browser / stop_login_browser invokes _trim_process_memory() and clears dm.interaction.capture
+    """
+    import asyncio
+    import sys
+    import threading
+    import time
+    import types
+    import pytest
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    # (a) Concurrent ensure_login_browser_started + stop_browser lock safety & failed start_browser cleanup
+    rt = HeadlessRuntime(configs_dir=tmp_path / "cfg", logs_dir=tmp_path / "logs")
+    rt.update_settings({"cloud": {"cdp_url": "http://127.0.0.1:9222", "login_cdp_url": "http://127.0.0.1:9223"}})
+    rt.login_cloud.inspect_state = lambda: {"state": "need_login"}  # type: ignore[method-assign]
+    rt.cloud.inspect_state = lambda: {"state": "need_login"}  # type: ignore[method-assign]
+
+    created: list[Any] = []
+    create_lock = threading.Lock()
+
+    class _SlowFakeCap:
+        def __init__(self, cfg, exit_event):
+            self.account_tag = sanitize_account_tag(cfg.get("account_tag", "default"))
+            self.cdp_url = str(cfg.get("cdp_url") or "")
+            self._connected = False
+            self.close_calls = 0
+            with create_lock:
+                created.append(self)
+
+        def connected(self) -> bool:
+            return self._connected
+
+        def start_browser(self) -> None:
+            time.sleep(0.03)
+            self._connected = True
+
+        def close(self) -> None:
+            self._connected = False
+            self.close_calls += 1
+
+    monkeypatch.setattr("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _SlowFakeCap)
+    errors: list[BaseException] = []
+
+    def _worker_start() -> None:
+        try:
+            rt.ensure_login_browser_started(account_tag="acc1")
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _worker_stop() -> None:
+        try:
+            time.sleep(0.01)
+            rt.stop_browser(purpose="login")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_worker_start),
+        threading.Thread(target=_worker_start),
+        threading.Thread(target=_worker_stop),
+        threading.Thread(target=_worker_start),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert errors == []
+
+    active = rt._login_browser_capture
+    for inst in created:
+        if inst is not active:
+            assert inst.close_calls >= 1
+
+    rt.stop_browser(purpose="all")
+    for inst in created:
+        assert inst.close_calls >= 1
+
+    # Failed start_browser must ALWAYS call cap.close() and leave capture unset
+    failed_caps: list[Any] = []
+
+    class _FailStartCap(_SlowFakeCap):
+        def start_browser(self) -> None:
+            failed_caps.append(self)
+            raise TimeoutError("cdp start timeout")
+
+    monkeypatch.setattr("plugins.headless_cloud.runtime.HeadlessBrowserCaptureMethod", _FailStartCap)
+    with pytest.raises(TimeoutError):
+        rt.ensure_login_browser_started(account_tag="acc_fail")
+    assert rt._login_browser_capture is None
+    assert len(failed_caps) == 1 and failed_caps[0].close_calls == 1
+
+    with pytest.raises(TimeoutError):
+        rt.ensure_browser_started(account_tag="acc_fail", persist_tag=False)
+    assert rt._browser_capture is None
+    assert len(failed_caps) == 2 and failed_caps[1].close_calls == 1
+
+    # (d) stop_browser / stop_login_browser invokes _trim_process_memory() and clears dm.interaction.capture
+    trim_calls = 0
+    orig_trim = rt._trim_process_memory
+
+    def _counting_trim() -> None:
+        nonlocal trim_calls
+        trim_calls += 1
+        orig_trim()
+
+    rt._trim_process_memory = _counting_trim  # type: ignore[method-assign]
+    fake_interaction = types.SimpleNamespace(capture=object())
+    fake_dm = types.SimpleNamespace(
+        capture_method=types.SimpleNamespace(close=lambda: None),
+        interaction=fake_interaction,
+    )
+    rt._ok_instance = types.SimpleNamespace(device_manager=fake_dm)
+    rt.stop_browser(purpose="task")
+    assert trim_calls == 1
+    assert fake_dm.capture_method is None
+    assert fake_interaction.capture is None
+    rt.stop_login_browser()
+    assert trim_calls == 2
+
+    # (b) _close_async ALWAYS calls playwright.stop() even when CDP/page steps hang + fresh-tab replacement + future cancel
+    cap = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9223", "capture": "screenshot"}, threading.Event())
+    try:
+        hang_events: list[str] = []
+
+        class _HangingCdp:
+            async def send(self, method: str, params=None):
+                hang_events.append(f"cdp:{method}")
+                await asyncio.sleep(10.0)
+
+            async def detach(self):
+                hang_events.append("cdp:detach")
+                await asyncio.sleep(10.0)
+
+        class _HangingPage:
+            def is_closed(self) -> bool:
+                return False
+
+            async def evaluate(self, _js: str):
+                hang_events.append("page:eval")
+                await asyncio.sleep(10.0)
+
+            async def goto(self, _url: str, timeout: int = 2000):
+                hang_events.append("page:goto")
+                await asyncio.sleep(10.0)
+
+            async def close(self):
+                hang_events.append("page:close")
+                await asyncio.sleep(10.0)
+
+        class _HangingBrowser:
+            def __init__(self, pg):
+                self.pages = [pg]
+
+            async def new_page(self):
+                hang_events.append("browser:new_page")
+                await asyncio.sleep(10.0)
+
+        class _TrackingPw:
+            def __init__(self):
+                self.stopped = False
+
+            async def stop(self):
+                self.stopped = True
+                hang_events.append("pw:stop")
+
+        pg = _HangingPage()
+        pw = _TrackingPw()
+        cap.page = pg
+        cap._cdp = _HangingCdp()
+        cap._cdp_script_ids = ["scr-1"]
+        cap._cdp_emulation_applied = True
+        cap.browser = _HangingBrowser(pg)
+        cap.playwright = pw
+        cap._owns_browser = False
+        cap._owns_context = False
+
+        real_wait_for = asyncio.wait_for
+
+        async def _fast_wait_for(aw, timeout=None):
+            return await real_wait_for(aw, timeout=min(timeout, 0.03) if timeout is not None else None)
+
+        monkeypatch.setattr("plugins.headless_cloud.headless_browser.asyncio.wait_for", _fast_wait_for)
+        cap.run_in_loop(cap._close_async(), timeout=5.0)
+        assert pw.stopped is True
+        assert cap.playwright is None
+        assert "pw:stop" in hang_events
+        monkeypatch.setattr("plugins.headless_cloud.headless_browser.asyncio.wait_for", real_wait_for)
+
+        # Fresh-tab replacement on shared CDP close destroys old WebContents while keeping blank tab alive
+        swap_events: list[str] = []
+
+        class _SwapPage:
+            def __init__(self, name: str):
+                self.name = name
+                self._closed = False
+
+            def is_closed(self) -> bool:
+                return self._closed
+
+            async def evaluate(self, _js: str):
+                swap_events.append(f"eval:{self.name}")
+
+            async def close(self):
+                self._closed = True
+                swap_events.append(f"close:{self.name}")
+
+        old_tab = _SwapPage("old")
+        new_tab = _SwapPage("blank")
+
+        class _SwapCtx:
+            def __init__(self):
+                self.pages = [old_tab]
+                self.closed = False
+
+            async def new_page(self):
+                swap_events.append("new_page")
+                self.pages.append(new_tab)
+                return new_tab
+
+            async def close(self):
+                self.closed = True
+
+        ctx = _SwapCtx()
+        cap.page = old_tab
+        cap.browser = ctx
+        cap._owns_browser = False
+        cap._owns_context = False
+        cap.playwright = _TrackingPw()
+        cap.run_in_loop(cap._close_async(), timeout=5.0)
+        assert old_tab.is_closed() is True
+        assert new_tab.is_closed() is False
+        assert ctx.closed is False
+        assert swap_events == ["eval:old", "new_page", "close:old"]
+
+        # _owns_context=True closes created context on empty CDP
+        ctx2 = _SwapCtx()
+        cap.browser = ctx2
+        cap._owns_browser = False
+        cap._owns_context = True
+        cap.run_in_loop(cap._close_async(), timeout=5.0)
+        assert ctx2.closed is True
+        assert cap._owns_context is False
+
+        # run_in_loop / _run_quietly cancel timed-out coroutines
+        cancelled_flags: list[bool] = []
+
+        async def _slow_coro():
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                cancelled_flags.append(True)
+                raise
+
+        with pytest.raises(TimeoutError):
+            cap.run_in_loop(_slow_coro(), timeout=0.03)
+        assert cap._run_quietly(_slow_coro(), timeout=0.03) is None
+        time.sleep(0.05)
+        assert len(cancelled_flags) == 2
+    finally:
+        cap.close()
+    assert cap.loop.is_closed()
+
+    # (c) _launch_browser_async closes prior playwright before restarting
+    cap2 = HeadlessBrowserCaptureMethod({"cdp_url": "http://127.0.0.1:9223", "capture": "screenshot"}, threading.Event())
+    try:
+        prior_pw_stopped = False
+
+        class _PriorPw:
+            async def stop(self):
+                nonlocal prior_pw_stopped
+                prior_pw_stopped = True
+
+        class _LaunchPage:
+            def __init__(self):
+                self.url = "about:blank"
+                self._closed = False
+
+            def is_closed(self) -> bool:
+                return self._closed
+
+            def on(self, _evt: str, _cb: Any) -> None:
+                pass
+
+            async def set_viewport_size(self, _vp: dict[str, int]) -> None:
+                pass
+
+            async def goto(self, url: str, **_kw: Any) -> None:
+                self.url = url
+
+            async def evaluate(self, _js: str) -> None:
+                pass
+
+            async def close(self) -> None:
+                self._closed = True
+
+        class _LaunchCdp:
+            async def send(self, method: str, params=None):
+                if method == "Page.addScriptToEvaluateOnNewDocument":
+                    return {"identifier": "ef-script-1"}
+                return {}
+
+            async def detach(self):
+                pass
+
+        page_obj = _LaunchPage()
+
+        class _LaunchCtx:
+            pages = [page_obj]
+
+            async def new_cdp_session(self, _page):
+                return _LaunchCdp()
+
+        class _LaunchBrowser:
+            contexts = [_LaunchCtx()]
+
+            async def close(self):
+                pass
+
+        class _NewPw:
+            def __init__(self):
+                self.chromium = types.SimpleNamespace(connect_over_cdp=self._connect)
+
+            async def _connect(self, _url: str):
+                return _LaunchBrowser()
+
+            async def stop(self):
+                pass
+
+        class _Starter:
+            async def start(self):
+                return _NewPw()
+
+        fake_pw_mod = types.ModuleType("playwright.async_api")
+        fake_pw_mod.async_playwright = lambda: _Starter()  # type: ignore[attr-defined]
+        fake_pw_pkg = types.ModuleType("playwright")
+        fake_pw_pkg.async_api = fake_pw_mod  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "playwright", fake_pw_pkg)
+        monkeypatch.setitem(sys.modules, "playwright.async_api", fake_pw_mod)
+
+        cap2.playwright = _PriorPw()
+        cap2.run_in_loop(cap2._launch_browser_async(), timeout=5.0)
+        assert prior_pw_stopped is True
+
+        # Last-resort driver process termination if playwright.stop() raises/hangs during close()
+        term_events: list[str] = []
+
+        class _StubProc:
+            returncode = None
+
+            def terminate(self):
+                term_events.append("proc_terminate")
+
+        class _StubTransport:
+            def __init__(self):
+                self._proc = _StubProc()
+
+            def request_stop(self):
+                term_events.append("request_stop")
+
+        class _HungPw:
+            def __init__(self):
+                self._client = types.SimpleNamespace(_transport=_StubTransport())
+
+            async def stop(self):
+                raise TimeoutError("pw stop hung")
+
+        cap2.playwright = _HungPw()
+    finally:
+        cap2.close()
+    assert cap2.playwright is None
+    assert "request_stop" in term_events
+    assert "proc_terminate" in term_events

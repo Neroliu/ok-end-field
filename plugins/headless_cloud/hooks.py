@@ -202,6 +202,7 @@ def install_hooks(
                 preferred = self_dm.device_dict["browser"]
 
             if preferred and preferred.get("device") == "browser":
+                created_new = False
                 if not isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
                     if self_dm.capture_method is not None:
                         try:
@@ -214,12 +215,26 @@ def install_hooks(
                         global_config=self_dm.global_config,
                     )
                     self_dm.capture_method = capture
-                    if on_browser_created is not None:
-                        on_browser_created(capture)
+                    created_new = True
                 if not isinstance(self_dm.interaction, EfBrowserInteraction):
                     self_dm.interaction = EfBrowserInteraction(self_dm.capture_method)
+                else:
+                    self_dm.interaction.capture = self_dm.capture_method
                 if not self_dm.capture_method.connected():
-                    self_dm.capture_method.start_browser()
+                    try:
+                        self_dm.capture_method.start_browser()
+                    except BaseException:
+                        if created_new:
+                            try:
+                                self_dm.capture_method.close()
+                            except Exception:
+                                pass
+                            self_dm.capture_method = None
+                            if getattr(self_dm, "interaction", None) is not None and hasattr(self_dm.interaction, "capture"):
+                                self_dm.interaction.capture = None
+                        raise
+                if created_new and on_browser_created is not None:
+                    on_browser_created(self_dm.capture_method)
                 preferred["connected"] = self_dm.capture_method.connected()
                 if notify:
                     try:
