@@ -2069,3 +2069,278 @@ def test_okef_login_status_task_status_and_no_playtime_early_abort(tmp_path: Pat
     assert rt3._browser_capture is None
     assert rt3.get_task_status()["last_result"] == "no_playtime"
     assert rt3.get_task_status()["cloud_quota"]["exhausted"] is True
+
+
+def test_enter_game_spa_hydration_grace_and_immediate_hard_unauth(tmp_path: Path):
+    """Regression: right after domcontentloaded on :9222 task startup, endfield.hypergryph.com/cloud
+    may render its landing shell ('下载游戏' + '开始游戏') while hg-account-web-sdk is still hydrating
+    cloud-game-web:user and lobby DOM. enter_game() must tolerate transient SPA hydration without
+    falsely raising CloudLoginRequiredError, yet still fail fast on explicit expiry/open login modal
+    and raise CloudLoginRequiredError if auth never hydrates past the grace window.
+    """
+    import time
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+
+    # 1. Transient landing shell with Hypergryph cookie -> hydrates on 3rd poll -> enters game cleanly
+    cap = _FakeCapture()
+    cap.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap.text = "首页 更多 下载游戏 开始游戏 用户中心"
+    polls = 0
+    promote_calls = 0
+
+    def _promote() -> int:
+        nonlocal promote_calls
+        promote_calls += 1
+        return 1
+
+    cap.promote_session_cookies = _promote  # type: ignore[attr-defined]
+    orig_eval = cap.evaluate_all_frames
+
+    def _hydrating_eval(script: str, arg: Any = None):
+        nonlocal polls
+        if isinstance(arg, list) and "开始游戏" in arg:
+            cap.has_stream = True
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        if "document.body.innerText" in script:
+            polls += 1
+            if polls >= 3:
+                cap.auth = {
+                    "has_token": True,
+                    "has_sdk_token": True,
+                    "cuid": "",
+                    "cookie_keys": ["ACCOUNT"],
+                    "storage_keys": ["cloud-game-web:user:isLogin"],
+                }
+                cap.text = "首页 通行证UID：10001234 免费时长 120分钟 退出登录 开始游戏"
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _hydrating_eval  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    res = mgr.enter_game(timeout=5.0, poll_interval=0.05, login_hydration_grace=1.5)
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    assert polls >= 3
+    assert promote_calls >= 1
+
+    # 2. Stale cookie that NEVER hydrates past login_hydration_grace raises CloudLoginRequiredError
+    cap2 = _FakeCapture()
+    cap2.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap2.text = "首页 更多 下载游戏 开始游戏 用户中心"
+    mgr2 = HypergryphCloudManager(
+        capture_getter=lambda: cap2,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs2",
+        sessions_dir=tmp_path / "sessions2",
+    )
+    t0 = time.monotonic()
+    try:
+        mgr2.enter_game(timeout=5.0, poll_interval=0.05, login_hydration_grace=0.2)
+        raise AssertionError("Expected CloudLoginRequiredError after hydration grace elapsed")
+    except CloudLoginRequiredError:
+        assert (time.monotonic() - t0) >= 0.18
+
+    # 3. Explicit session_expired or visible login modal fails IMMEDIATELY without waiting for grace
+    cap3 = _FakeCapture()
+    cap3.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap3.text = "您的通行证账号登录已失效，请重新登录"
+    mgr3 = HypergryphCloudManager(
+        capture_getter=lambda: cap3,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs3",
+        sessions_dir=tmp_path / "sessions3",
+    )
+    t1 = time.monotonic()
+    try:
+        mgr3.enter_game(timeout=10.0, poll_interval=0.05, login_hydration_grace=5.0)
+        raise AssertionError("Expected immediate CloudLoginRequiredError on session_expired")
+    except CloudLoginRequiredError:
+        assert (time.monotonic() - t1) < 1.0
+
+
+def test_promote_session_cookies_and_qr_login_persistence(tmp_path: Path):
+    """Regression: Hypergryph session cookies (expires <= 0) must be promoted to persistent cookies
+    so they survive :9223 -> :9222 Chromium restarts; login_status() (QR login completion path) and
+    stop_browser(purpose='login') must both trigger promotion and snapshot persistence.
+    """
+    import time
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    now = time.time()
+
+    class _CookieBrowser:
+        def __init__(self, initial: list[dict[str, Any]]):
+            self._cookies: list[dict[str, Any]] = [dict(c) for c in initial]
+            self.added_batches: list[list[dict[str, Any]]] = []
+
+        async def cookies(self):
+            return [dict(c) for c in self._cookies]
+
+        async def add_cookies(self, items: list[dict[str, Any]]):
+            self.added_batches.append([dict(x) for x in items])
+            for upd in items:
+                replaced = False
+                for idx, cur in enumerate(self._cookies):
+                    if cur.get("name") == upd.get("name"):
+                        merged = dict(cur)
+                        merged.update(upd)
+                        self._cookies[idx] = merged
+                        replaced = True
+                        break
+                if not replaced:
+                    self._cookies.append(dict(upd))
+
+    class _CookiePage:
+        url = "https://endfield.hypergryph.com/cloud"
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def evaluate(self, _script: str, _arg: Any = None):
+            return None
+
+        async def reload(self, **_kw: Any):
+            return None
+
+    cap = HeadlessBrowserCaptureMethod({"capture": "screenshot"}, exit_event=None)
+    try:
+        mock_browser = _CookieBrowser([
+            # Hypergryph session cookies (must be promoted)
+            {"name": "ACCOUNT", "value": "tok1", "domain": ".hypergryph.com", "path": "/", "expires": -1, "httpOnly": True, "secure": True, "sameSite": "None"},
+            {"name": "HG_SID", "value": "sid2", "domain": "endfield.hypergryph.com", "path": "/", "expires": 0, "httpOnly": True, "secure": True},
+            {"name": "__Host-hg", "value": "h3", "domain": "as.hypergryph.com", "path": "/", "expires": -1, "secure": True},
+            {"name": "GRYPH_SESS", "value": "g4", "domain": ".gryphline.com", "path": "/", "expires": -1, "secure": False},
+            # Already-persistent Hypergryph cookie (must NOT be rewritten)
+            {"name": "PERSIST_OK", "value": "p5", "domain": ".hypergryph.com", "path": "/", "expires": now + 86400},
+            # Third-party session cookie (must NOT be touched)
+            {"name": "OTHER_SESS", "value": "o6", "domain": ".example.com", "path": "/", "expires": -1},
+        ])
+        cap.browser = mock_browser
+        cap.page = _CookiePage()
+
+        promoted = cap.promote_session_cookies(ttl_seconds=7 * 86400)
+        assert promoted == 4
+        by_name = {c["name"]: c for c in mock_browser._cookies}
+        assert by_name["ACCOUNT"]["expires"] > now + 6 * 86400
+        assert by_name["ACCOUNT"]["httpOnly"] is True
+        assert by_name["ACCOUNT"]["secure"] is True
+        assert by_name["HG_SID"]["expires"] > now + 6 * 86400
+        assert by_name["GRYPH_SESS"]["expires"] > now + 6 * 86400
+        assert by_name["OTHER_SESS"]["expires"] == -1
+        # __Host- cookie uses https url instead of domain/path in add_cookies payload
+        host_payload = next(x for x in mock_browser.added_batches[0] if x["name"] == "__Host-hg")
+        assert host_payload["url"] == "https://as.hypergryph.com/"
+        assert "domain" not in host_payload
+        assert host_payload["secure"] is True
+
+        # Second call is a no-op since Hypergryph session cookies are now persistent
+        assert cap.promote_session_cookies() == 0
+
+        # inject_storage_session also promotes Hypergryph session cookies
+        inj = cap.inject_storage_session(
+            cookies=[{"name": "INJ_SESS", "value": "v", "domain": ".hypergryph.com", "path": "/", "expires": -1}],
+            reload=False,
+        )
+        assert inj["ok"] is True
+        by_name2 = {c["name"]: c for c in mock_browser._cookies}
+        assert by_name2["INJ_SESS"]["expires"] > now + 20 * 86400
+    finally:
+        cap.close()
+
+    # QR login completion path: GET /api/cloudgame/login/status promotes cookies & saves snapshot
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    rt.update_settings({"cloud": {"cdp_url": "http://127.0.0.1:9222", "login_cdp_url": "http://127.0.0.1:9223"}})
+    login_cap = _FakeCapture()
+    login_cap.account_tag = "acc_qr_persist"
+    login_cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    login_cap.text = "首页 通行证UID：998877 免费时长 600分钟 退出登录 开始游戏"
+    promote_hits = 0
+
+    def _rec_promote() -> int:
+        nonlocal promote_hits
+        promote_hits += 1
+        return 1
+
+    login_cap.promote_session_cookies = _rec_promote  # type: ignore[attr-defined]
+    rt._login_browser_capture = login_cap  # type: ignore[assignment]
+
+    st = rt.get_login_cloud().login_status()
+    assert st["logged_in"] is True
+    assert promote_hits == 1
+    assert (tmp_path / "configs" / "cloud_sessions" / "acc_qr_persist.json").is_file()
+
+    # Stopping login browser defensively promotes session cookies before closing
+    rt.stop_browser(purpose="login")
+    assert promote_hits == 2
+    assert login_cap.closed_count == 1
+
+
+def test_no_false_positive_logged_in_before_auth_commits(tmp_path: Path):
+    """Regression: partial/stale cookies during blank/loading redirect, blank page with sdk token,
+    unauthenticated promo text without tokens, or visible captcha/QR/login UI must NEVER report logged_in=True.
+    """
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # 1. Partial/intermediate cookie on blank or loading transition page (no lobby DOM, no cloud-game-web:user)
+    cap.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    for transitional_text in ("", "加载中..."):
+        cap.text = transitional_text
+        st = mgr.inspect_state()
+        assert st["state"] == "loading"
+        assert st["logged_in"] is False
+        ls = mgr.login_status()
+        assert ls["logged_in"] is False
+
+    # 2. cloud-game-web:user isLogin=true on blank page mid-reload stays 'loading' until page renders
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap.text = ""
+    st_blank = mgr.inspect_state()
+    assert st_blank["state"] == "loading"
+    assert st_blank["logged_in"] is False
+
+    # 3. Unauthenticated landing page with promo copy ('畅玩卡') and zero tokens -> need_login
+    cap.auth = {"has_token": False, "has_sdk_token": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+    cap.text = "首页 下载游戏 开始游戏 开通畅玩卡立享加速"
+    st_promo = mgr.inspect_state()
+    assert st_promo["state"] == "need_login"
+    assert st_promo["logged_in"] is False
+
+    # 4. Active captcha visible during login_status() forces logged_in=False
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap.text = "首页 通行证UID：10001234 免费时长 600分钟 退出登录 开始游戏"
+    cap.captcha_present = True
+    ls_cap = mgr.login_status()
+    assert ls_cap["captcha_required"] is True
+    assert ls_cap["logged_in"] is False
+    assert ls_cap["state"] == "need_login"
+

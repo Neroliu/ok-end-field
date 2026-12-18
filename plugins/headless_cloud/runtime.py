@@ -458,6 +458,16 @@ class HeadlessRuntime:
         if self._login_browser_capture is not None:
             login_cap = self._login_browser_capture
             self._login_browser_capture = None
+            if (
+                self.login_cloud.state in ("logged_in_lobby", "in_queue", "in_game")
+                and login_cap.connected()
+            ):
+                promote_fn = getattr(login_cap, "promote_session_cookies", None)
+                if callable(promote_fn):
+                    try:
+                        promote_fn()
+                    except Exception as e:
+                        logger.debug("Promoting session cookies before closing login browser failed: %s", e)
             try:
                 login_cap.close()
             except Exception as e:
@@ -502,6 +512,17 @@ class HeadlessRuntime:
                 if self.has_dedicated_login_browser() or self._login_browser_capture is not None:
                     self._stop_login_browser_locked()
                 elif not self.task_status.get("running") and not self._is_worker_proc_alive():
+                    if (
+                        self._browser_capture is not None
+                        and self._browser_capture.connected()
+                        and self.cloud.state in ("logged_in_lobby", "in_queue", "in_game")
+                    ):
+                        promote_fn = getattr(self._browser_capture, "promote_session_cookies", None)
+                        if callable(promote_fn):
+                            try:
+                                promote_fn()
+                            except Exception as e:
+                                logger.debug("Promoting session cookies before closing single-browser login failed: %s", e)
                     self._stop_task_browser_locked()
             elif norm_purpose == "task":
                 self._stop_task_browser_locked()

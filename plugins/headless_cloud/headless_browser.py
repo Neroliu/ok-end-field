@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 import logging
 import os
 import re
@@ -29,6 +28,78 @@ TAP_CHECK_INTERVAL = 1.0
 SCREENSHOT_TIMEOUT_MS = 5000
 FRAME_SOURCE_TIMEOUT = 12.0
 TAP_RETRY_AFTER_FAILURE = 30.0
+DEFAULT_PERSISTENT_COOKIE_TTL_SECONDS = 30 * 24 * 3600
+HYPERGRYPH_COOKIE_DOMAIN_SUFFIXES = (
+    "hypergryph.com",
+    "gryphline.com",
+)
+
+
+def _cookie_domain_matches(domain: str, suffixes: tuple[str, ...]) -> bool:
+    host = str(domain or "").strip().lower().lstrip(".")
+    if not host:
+        return False
+    for raw_suffix in suffixes:
+        suf = str(raw_suffix or "").strip().lower().lstrip(".")
+        if not suf:
+            continue
+        if host == suf or host.endswith("." + suf):
+            return True
+    return False
+
+
+def _is_session_cookie_expires(raw_expires: Any) -> bool:
+    if raw_expires is None or raw_expires == "":
+        return True
+    try:
+        val = float(raw_expires)
+    except (TypeError, ValueError):
+        return True
+    return val <= 0.0
+
+
+def _build_persistent_cookie_payload(cookie: dict[str, Any], persistent_expires: float) -> dict[str, Any] | None:
+    name = str(cookie.get("name") or "")
+    if not name or cookie.get("value") is None:
+        return None
+    value = str(cookie.get("value"))
+    payload: dict[str, Any] = {
+        "name": name,
+        "value": value,
+        "expires": float(persistent_expires),
+    }
+
+    raw_url = str(cookie.get("url") or "").strip()
+    raw_domain = str(cookie.get("domain") or "").strip()
+    raw_path = str(cookie.get("path") or "/").strip() or "/"
+
+    if name.startswith("__Host-"):
+        host = raw_domain.lstrip(".") if raw_domain else urlsplit(raw_url).hostname or ""
+        if not host:
+            return None
+        payload["url"] = f"https://{host}/"
+        payload["secure"] = True
+    elif raw_domain:
+        payload["domain"] = raw_domain
+        payload["path"] = raw_path
+    elif raw_url:
+        payload["url"] = raw_url
+    else:
+        return None
+
+    if "httpOnly" in cookie:
+        payload["httpOnly"] = bool(cookie.get("httpOnly"))
+    if "secure" in cookie and "secure" not in payload:
+        payload["secure"] = bool(cookie.get("secure"))
+
+    same_site = cookie.get("sameSite")
+    if same_site in ("Strict", "Lax", "None"):
+        payload["sameSite"] = same_site
+        if same_site == "None":
+            payload["secure"] = True
+    if name.startswith("__Secure-"):
+        payload["secure"] = True
+    return payload
 
 PROFILE_LOCK_FILES = (
     "DevToolsActivePort",
@@ -1688,6 +1759,80 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         res = self._run_quietly(_act(), timeout=12.0)
         return res if isinstance(res, dict) else dict(empty)
 
+    def promote_session_cookies(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_PERSISTENT_COOKIE_TTL_SECONDS,
+        domain_suffixes: tuple[str, ...] | None = None,
+    ) -> int:
+        """Promote session cookies (expires <= 0) on Hypergryph domains to persistent cookies.
+
+        Chromium discards session cookies whenever the login browser (:9223) exits before
+        the task browser (:9222) starts against the same user-data-dir. Rewriting them with
+        an explicit future ``expires`` persists them into Chromium's SQLite Cookies DB.
+        """
+        if self.browser is None or not self.connected():
+            return 0
+
+        base_suffixes = tuple(domain_suffixes) if domain_suffixes is not None else HYPERGRYPH_COOKIE_DOMAIN_SUFFIXES
+        extra_hosts: list[str] = []
+        try:
+            cur_host = urlsplit(self.get_current_url()).hostname or ""
+            if cur_host:
+                extra_hosts.append(cur_host)
+        except Exception:
+            pass
+        target_suffixes = tuple(dict.fromkeys([*base_suffixes, *extra_hosts]))
+        target_expires = float(int(time.time()) + max(3600, int(ttl_seconds)))
+
+        async def _act() -> int:
+            if self.browser is None:
+                return 0
+            try:
+                cookies = await self.browser.cookies()
+            except Exception as e:
+                logger.debug("Reading cookies for session promotion failed: %s", e)
+                return 0
+
+            to_promote: list[dict[str, Any]] = []
+            for cookie in cookies or []:
+                if not isinstance(cookie, dict):
+                    continue
+                if not _is_session_cookie_expires(cookie.get("expires")):
+                    continue
+                domain = str(cookie.get("domain") or "")
+                if not _cookie_domain_matches(domain, target_suffixes):
+                    continue
+                payload = _build_persistent_cookie_payload(cookie, target_expires)
+                if payload is not None:
+                    to_promote.append(payload)
+
+            if not to_promote:
+                return 0
+
+            try:
+                await self.browser.add_cookies(to_promote)
+                promoted = len(to_promote)
+            except Exception as batch_err:
+                logger.debug("Batch session-cookie promotion failed (%s); falling back per-cookie", batch_err)
+                promoted = 0
+                for item in to_promote:
+                    try:
+                        await self.browser.add_cookies([item])
+                        promoted += 1
+                    except Exception as single_err:
+                        logger.debug("Promoting cookie %s failed: %s", item.get("name"), single_err)
+            if promoted > 0:
+                logger.info(
+                    "Promoted %d Hypergryph session cookie(s) to persistent storage (ttl=%ds).",
+                    promoted,
+                    max(3600, int(ttl_seconds)),
+                )
+            return promoted
+
+        res = self._run_quietly(_act(), timeout=8.0)
+        return int(res) if isinstance(res, int) else 0
+
     def inject_storage_session(
         self,
         local_storage: dict[str, Any] | None = None,
@@ -1701,7 +1846,20 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
 
         async def _act() -> dict[str, Any]:
             if cookies and self.browser is not None:
-                await self.browser.add_cookies(cookies)
+                persistent_expires = float(int(time.time()) + DEFAULT_PERSISTENT_COOKIE_TTL_SECONDS)
+                normalized_cookies: list[dict[str, Any]] = []
+                for raw in cookies:
+                    if not isinstance(raw, dict):
+                        continue
+                    item = dict(raw)
+                    domain = str(item.get("domain") or urlsplit(str(item.get("url") or "")).hostname or "")
+                    if _is_session_cookie_expires(item.get("expires")) and _cookie_domain_matches(
+                        domain, HYPERGRYPH_COOKIE_DOMAIN_SUFFIXES
+                    ):
+                        item["expires"] = persistent_expires
+                    normalized_cookies.append(item)
+                if normalized_cookies:
+                    await self.browser.add_cookies(normalized_cookies)
             if local_storage:
                 await self.page.evaluate(
                     """(entries) => {

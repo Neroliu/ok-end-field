@@ -30,6 +30,18 @@ from plugins.headless_cloud.headless_browser import sanitize_account_tag
 
 logger = logging.getLogger("headless_cloud.hypergryph")
 
+# Strictly user-authenticated lobby markers that never appear on unauthenticated promo/landing pages.
+STRONG_LOBBY_AUTH_TEXTS = (
+    "通行证UID",
+    "退出登录",
+    "未开通畅玩卡",
+    "正在使用畅玩卡",
+    "正在使用体验卡",
+    "体验卡生效中",
+    "畅玩卡生效中",
+    "准备开始游戏",
+)
+
 # Official strings extracted from endfield.hypergryph.com/cloud frontend bundle & hg-account-web-sdk.
 # IMPORTANT: "开始游戏" is rendered on the UNAUTHENTICATED landing page too, so it MUST NOT be in LOBBY_AUTH_TEXTS!
 LOBBY_AUTH_TEXTS = (
@@ -698,6 +710,9 @@ class HypergryphCloudManager:
         self._last_login_stage: str = "idle"
         self._last_login_error: str = ""
         self._last_phone: str = ""
+        self._last_inspect_meta: dict[str, Any] = {}
+        self._last_snapshot_saved_at: float = 0.0
+        self._last_snapshot_tag: str = ""
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -970,11 +985,13 @@ class HypergryphCloudManager:
         # 4. Login prompt / visible login modal / unauthenticated landing page
         login_prompt_hit = any(m in text for m in LOGIN_PROMPT_MARKERS)
         lobby_auth_hit = any(m in text for m in LOBBY_AUTH_TEXTS)
+        strong_lobby_auth_hit = any(m in text for m in STRONG_LOBBY_AUTH_TEXTS)
         landing_page_hit = any(m in text for m in LANDING_PAGE_MARKERS)
         session_expired = "登录已失效" in text or "登录信息已失效" in text or "请重新登录" in text
         has_token = bool(auth.get("has_token"))
         has_sdk_token = bool(auth.get("has_sdk_token"))
         login_dialog_visible = self._has_login_dialog_visible() or (self._find_qrcode_element() is not None)
+        committed_lobby_auth = strong_lobby_auth_hit or (lobby_auth_hit and has_token)
 
         # On endfield.hypergryph.com/cloud, the unauthenticated landing page renders "下载游戏" + "开始游戏"
         # (and "用户中心") without any authenticated lobby info ("通行证UID"/"免费时长"/"付费时长"/"畅玩卡"/"退出登录").
@@ -983,9 +1000,20 @@ class HypergryphCloudManager:
                 ("下载游戏" in text and "开始游戏" in text)
                 or (landing_page_hit and not has_token)
             )
-            and not lobby_auth_hit
+            and not committed_lobby_auth
             and not has_sdk_token
         )
+
+        inspect_meta = {
+            "has_token": has_token,
+            "has_sdk_token": has_sdk_token,
+            "session_expired": session_expired,
+            "login_dialog_visible": login_dialog_visible,
+            "login_prompt_hit": login_prompt_hit,
+            "unauth_landing_hit": unauth_landing_hit,
+            "lobby_auth_hit": lobby_auth_hit,
+            "committed_lobby_auth": committed_lobby_auth,
+        }
 
         if (
             session_expired
@@ -999,17 +1027,21 @@ class HypergryphCloudManager:
                 self.url = url
                 self.detail = "需要完成鹰角通行证登录（支持扫码或手机号验证码）"
                 self.queue_info = None
+                self._last_inspect_meta = inspect_meta
                 self.last_checked_at = time.time()
             return self.get_status()
 
-        # 5. Logged-in lobby
-        if lobby_auth_hit or has_token:
+        # 5. Logged-in lobby: require committed lobby UI or committed cloud-game-web:user isLogin
+        # with rendered page content (never report logged_in_lobby solely from a transient/partial cookie
+        # while the page is blank or mid-OAuth redirect).
+        if committed_lobby_auth or (has_sdk_token and bool(text)):
             self._update_cloud_quota(raw_text, logged_in=True, in_game=False)
             with self._lock:
                 self.state = "logged_in_lobby"
                 self.url = url
                 self.detail = "已登录《云·终末地》大厅，等待开始游戏"
                 self.queue_info = None
+                self._last_inspect_meta = inspect_meta
                 self.last_checked_at = time.time()
             return self.get_status()
 
@@ -1019,6 +1051,7 @@ class HypergryphCloudManager:
             self.url = url
             self.detail = text[:120] if text else "云游戏页面加载中"
             self.queue_info = None
+            self._last_inspect_meta = inspect_meta
             self.last_checked_at = time.time()
         return self.get_status()
 
@@ -1096,6 +1129,7 @@ class HypergryphCloudManager:
         account_tag: str = "default",
         poll_interval: float = 1.5,
         on_quota: Callable[[dict[str, Any]], None] | None = None,
+        login_hydration_grace: float | None = None,
     ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -1116,9 +1150,13 @@ class HypergryphCloudManager:
 
         cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
         max_wait = float(timeout if timeout is not None else cloud_cfg.get("queue_timeout", 3600))
-        deadline = time.monotonic() + max(10.0, max_wait)
+        start_time = time.monotonic()
+        deadline = start_time + max(10.0, max_wait)
         last_start_click = 0.0
-        loading_since = time.monotonic()
+        loading_since = start_time
+        need_login_since: float | None = None
+        seen_logged_in = False
+        promoted_on_enter = False
 
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
@@ -1136,12 +1174,44 @@ class HypergryphCloudManager:
                 )
 
             if state == "need_login":
+                with self._lock:
+                    meta = dict(self._last_inspect_meta)
+                hard_unauth = (
+                    seen_logged_in
+                    or bool(meta.get("session_expired"))
+                    or bool(meta.get("login_dialog_visible"))
+                )
+                if not hard_unauth:
+                    now = time.monotonic()
+                    if need_login_since is None:
+                        need_login_since = now
+                    if login_hydration_grace is not None:
+                        eff_grace = max(0.0, float(login_hydration_grace))
+                    else:
+                        base_grace = 10.0 if meta.get("has_token") else 2.5
+                        eff_grace = min(base_grace, max(0.5, (deadline - start_time) * 0.5))
+                    if (now - need_login_since) < eff_grace:
+                        logger.debug(
+                            "Transient need_login during SPA hydration (has_token=%s, elapsed=%.2fs/%.2fs); retrying...",
+                            bool(meta.get("has_token")),
+                            now - need_login_since,
+                            eff_grace,
+                        )
+                        time.sleep(min(0.5, max(0.05, float(poll_interval))))
+                        continue
                 raise CloudLoginRequiredError("《云·终末地》登录态不存在或已过期，请先通过 Web 控制台扫码或手机号登录")
+
+            if state in ("logged_in_lobby", "in_queue", "in_game"):
+                seen_logged_in = True
+                need_login_since = None
+                if not promoted_on_enter:
+                    self._persist_confirmed_login(cap, account_tag=account_tag, save_snapshot=False)
+                    promoted_on_enter = True
 
             _check_and_report_quota(st)
 
             if state == "in_game":
-                self.save_session_snapshot(account_tag=account_tag)
+                self._persist_confirmed_login(cap, account_tag=account_tag, save_snapshot=True, force_snapshot=True)
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《云·终末地》"}
 
@@ -1171,6 +1241,43 @@ class HypergryphCloudManager:
         return {"ok": False, "state": self.state, "message": f"等待进入《云·终末地》超时 ({int(max_wait)}s)"}
 
     # ── Session persistence snapshot ──
+
+    def _persist_confirmed_login(
+        self,
+        cap: Any | None = None,
+        *,
+        account_tag: str | None = None,
+        save_snapshot: bool = False,
+        force_snapshot: bool = False,
+    ) -> int:
+        """Promote session cookies to persistent storage and optionally save a storage snapshot."""
+        target_cap = cap if cap is not None else self._capture()
+        if target_cap is None or not target_cap.connected():
+            return 0
+        promoted = 0
+        promote_fn = getattr(target_cap, "promote_session_cookies", None)
+        if callable(promote_fn):
+            try:
+                res = promote_fn()
+                if isinstance(res, int):
+                    promoted = res
+            except Exception as e:
+                logger.debug("Promoting session cookies failed: %s", e)
+
+        if save_snapshot:
+            eff_tag = sanitize_account_tag(
+                account_tag or str(getattr(target_cap, "account_tag", "") or "default")
+            )
+            now = time.monotonic()
+            should_save = force_snapshot or promoted > 0 or (
+                eff_tag != self._last_snapshot_tag or (now - self._last_snapshot_saved_at) >= 15.0
+            )
+            if should_save:
+                saved = self.save_session_snapshot(account_tag=eff_tag)
+                if saved is not None:
+                    self._last_snapshot_saved_at = now
+                    self._last_snapshot_tag = eff_tag
+        return promoted
 
     def save_session_snapshot(self, account_tag: str = "default") -> Path | None:
         cap = self._capture()
@@ -1412,6 +1519,7 @@ class HypergryphCloudManager:
 
         cur_state = self.inspect_state()
         if cur_state.get("logged_in"):
+            self._persist_confirmed_login(cap, save_snapshot=True)
             self._last_login_stage = "logged_in"
             return {
                 "ok": False,
@@ -1490,6 +1598,7 @@ class HypergryphCloudManager:
                 else:
                     st_now = self.inspect_state()
                     if st_now.get("logged_in"):
+                        self._persist_confirmed_login(cap, save_snapshot=True)
                         self._last_login_stage = "logged_in"
                         return {
                             "ok": True,
@@ -1570,7 +1679,20 @@ class HypergryphCloudManager:
         phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS) if connected else {"found": False}
         auth = cap.get_auth_signals() if connected else {}
 
-        logged_in = st.get("state") in ("logged_in_lobby", "in_queue", "in_game")
+        raw_state = st.get("state")
+        has_active_login_ui = bool(captcha_box or qr_box or dialog_vis or phone_vis.get("found"))
+        if raw_state in ("in_queue", "in_game"):
+            logged_in = True
+        elif raw_state == "logged_in_lobby":
+            logged_in = not has_active_login_ui
+        else:
+            logged_in = False
+
+        eff_state = raw_state if (logged_in or raw_state != "logged_in_lobby") else "need_login"
+        if logged_in and connected:
+            self._persist_confirmed_login(cap, save_snapshot=True)
+            self._last_login_stage = "logged_in"
+
         qr_stage = (
             "qrcode_scanned"
             if (qr_box and qr_box.get("scanned"))
@@ -1587,7 +1709,7 @@ class HypergryphCloudManager:
             "ok": True,
             "logged_in": logged_in,
             "has_token": bool(auth.get("has_token")),
-            "state": st.get("state"),
+            "state": eff_state,
             "stage": stage,
             "login_dialog_visible": bool(dialog_vis or phone_vis.get("found") or qr_box),
             "qrcode_available": bool(qr_box),
@@ -1826,7 +1948,7 @@ class HypergryphCloudManager:
         while time.monotonic() < deadline:
             st = self.login_status()
             if st.get("logged_in"):
-                self.save_session_snapshot(account_tag=account_tag)
+                self._persist_confirmed_login(cap, account_tag=account_tag, save_snapshot=True, force_snapshot=True)
                 self._last_login_stage = "logged_in"
                 self._last_login_error = ""
                 return {**st, "ok": True, "logged_in": True, "message": "《云·终末地》登录成功"}
