@@ -13,7 +13,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from plugins.headless_cloud import LlmVisionError, PLUGIN_VERSION, ServerMaintenanceError
+from plugins.headless_cloud import (
+    CloudPlaytimeExhaustedError,
+    LlmVisionError,
+    PLUGIN_VERSION,
+    ServerMaintenanceError,
+)
 from plugins.headless_cloud.runtime import HeadlessRuntime
 
 logger = logging.getLogger("headless_cloud.server")
@@ -497,6 +502,12 @@ class HeadlessApiService:
         except ServerMaintenanceError as err:
             info = self.runtime.handle_maintenance(err)
             return 503, envelope(False, f"服务器维护中: {err.detail or err}", info)
+        except CloudPlaytimeExhaustedError as err:
+            return 400, envelope(
+                False,
+                str(err),
+                {"last_result": "no_playtime", "cloud_quota": err.cloud_quota},
+            )
         except LlmVisionError as err:
             return 400, envelope(False, str(err))
         except ValueError as err:

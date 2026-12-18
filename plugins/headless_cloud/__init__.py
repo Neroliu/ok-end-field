@@ -14,9 +14,11 @@ __all__ = [
     "EXIT_CANCELLED",
     "EXIT_MAINTENANCE",
     "EXIT_LOGIN_REQUIRED",
+    "EXIT_NO_PLAYTIME",
     "HeadlessCloudError",
     "ServerMaintenanceError",
     "CloudLoginRequiredError",
+    "CloudPlaytimeExhaustedError",
     "LlmVisionError",
 ]
 
@@ -29,6 +31,7 @@ EXIT_ERROR = 1
 EXIT_CANCELLED = 130
 EXIT_MAINTENANCE = 20
 EXIT_LOGIN_REQUIRED = 21
+EXIT_NO_PLAYTIME = 22
 
 
 class HeadlessCloudError(RuntimeError):
@@ -46,6 +49,14 @@ class ServerMaintenanceError(HeadlessCloudError):
 
 class CloudLoginRequiredError(HeadlessCloudError):
     """Raised when cloud session is missing/expired and requires login."""
+
+
+class CloudPlaytimeExhaustedError(HeadlessCloudError):
+    """Raised when cloud account has no active pass and 0 remaining playtime."""
+
+    def __init__(self, message: str, cloud_quota: dict | None = None):
+        super().__init__(message)
+        self.cloud_quota: dict = dict(cloud_quota) if isinstance(cloud_quota, dict) else {}
 
 
 class LlmVisionError(HeadlessCloudError):

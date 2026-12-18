@@ -1870,3 +1870,202 @@ def test_memory_leak_lifecycle_locks_playwright_teardown_and_trim(tmp_path: Path
     assert cap2.playwright is None
     assert "request_stop" in term_events
     assert "proc_terminate" in term_events
+
+
+def test_parse_cloud_quota_from_text_all_cases():
+    from datetime import date, timedelta
+    from plugins.headless_cloud.hypergryph_cloud import parse_cloud_quota_from_text
+
+    # 1. Active pass with days left + free/paid minutes
+    q1 = parse_cloud_quota_from_text("畅玩卡 剩余18天\n免费时长 120分钟\n付费时长 5分钟")
+    assert q1["supported"] is True
+    assert q1["checked"] is True
+    assert q1["has_pass"] is True
+    assert q1["pass_name"] == "畅玩卡"
+    assert q1["pass_days_left"] == 18
+    assert q1["pass_expire_text"] == "剩余18天"
+    assert q1["free_minutes"] == 120
+    assert q1["paid_minutes"] == 5
+    assert q1["remaining_minutes"] == 125
+    assert q1["remaining_text"] == "2小时5分钟"
+    assert q1["can_play"] is True
+    assert q1["exhausted"] is False
+
+    # 2. Hypergryph active card marker ("正在使用畅玩卡") + future date
+    future_day = (date.today() + timedelta(days=7)).isoformat()
+    q_hg = parse_cloud_quota_from_text("正在使用畅玩卡\n剩余时长 01:30:00")
+    assert q_hg["has_pass"] is True
+    assert q_hg["remaining_minutes"] == 90
+    assert q_hg["exhausted"] is False
+
+    q_date = parse_cloud_quota_from_text(f"畅玩卡 有效期至 {future_day}")
+    assert q_date["has_pass"] is True
+    assert q_date["pass_days_left"] == 7
+
+    # 3. No pass + free/paid minutes
+    q2 = parse_cloud_quota_from_text("未开通畅玩卡\n免费时长 30分钟\n付费时长 15分钟")
+    assert q2["checked"] is True
+    assert q2["has_pass"] is False
+    assert q2["remaining_minutes"] == 45
+    assert q2["remaining_text"] == "45分钟"
+    assert q2["can_play"] is True
+    assert q2["exhausted"] is False
+
+    # 4. No pass + 0 minutes -> exhausted=True
+    q3 = parse_cloud_quota_from_text("未开通畅玩卡\n免费时长 0分钟\n付费时长 0分钟")
+    assert q3["checked"] is True
+    assert q3["has_pass"] is False
+    assert q3["remaining_minutes"] == 0
+    assert q3["can_play"] is False
+    assert q3["exhausted"] is True
+
+    # 5. Zero-false-positive: unknown pass + 0 minutes must NOT set exhausted=True
+    q_unk = parse_cloud_quota_from_text("免费时长 0分钟")
+    assert q_unk["checked"] is True
+    assert q_unk["has_pass"] is None
+    assert q_unk["remaining_minutes"] == 0
+    assert q_unk["exhausted"] is False
+
+    # 6. Explicit zero-duration prompt -> exhausted=True
+    q4 = parse_cloud_quota_from_text("当前可用时长不足，请购买时长后再试")
+    assert q4["checked"] is True
+    assert q4["exhausted"] is True
+    assert q4["can_play"] is False
+
+    # 7. Active pass + "免费时长已用完" -> NOT exhausted
+    q_pass_free = parse_cloud_quota_from_text("畅玩卡生效中 免费时长已用完")
+    assert q_pass_free["has_pass"] is True
+    assert q_pass_free["exhausted"] is False
+
+    # 8. Empty / unparseable -> checked=False, exhausted=False
+    for raw in ("", "   ", "云·终末地 加载中... 开始游戏"):
+        q_empty = parse_cloud_quota_from_text(raw)
+        assert q_empty["supported"] is True
+        assert q_empty["checked"] is False
+        assert q_empty["has_pass"] is None
+        assert q_empty["remaining_minutes"] is None
+        assert q_empty["exhausted"] is False
+
+
+def test_okef_login_status_task_status_and_no_playtime_early_abort(tmp_path: Path):
+    import time
+    import types
+    from plugins.headless_cloud import EXIT_NO_PLAYTIME
+
+    # 1. Login status, cloud status, and task status expose cloud_quota
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    cap = _FakeCapture()
+    cap.text = "通行证UID: 889900\n畅玩卡 剩余12天\n免费时长 90分钟\n付费时长 10分钟\n开始游戏"
+    rt._browser_capture = cap  # type: ignore[assignment]
+    rt._login_browser_capture = cap  # type: ignore[assignment]
+    svc = HeadlessApiService(rt, access_token="")
+
+    code, login_res = svc.handle_json("GET", "/api/cloudgame/login/status")
+    assert code == 200
+    ql = login_res["data"]["cloud_quota"]
+    assert ql["checked"] is True
+    assert ql["has_pass"] is True
+    assert ql["pass_days_left"] == 12
+    assert ql["remaining_minutes"] == 100
+    assert ql["exhausted"] is False
+
+    code2, cloud_res = svc.handle_json("GET", "/api/cloudgame/status")
+    assert code2 == 200
+    assert cloud_res["data"]["cloud_quota"]["pass_days_left"] == 12
+
+    seen_quota_before_game: list[dict[str, Any]] = []
+    orig_eval_frames = cap.evaluate_all_frames
+
+    def _enter_transition(script: str, arg: Any = None):
+        if isinstance(arg, list) and "开始游戏" in arg:
+            st_c, t_res = svc.handle_json("GET", "/api/task/status")
+            assert st_c == 200
+            if t_res["data"].get("cloud_quota"):
+                seen_quota_before_game.append(t_res["data"]["cloud_quota"])
+            cap.has_stream = True
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        return orig_eval_frames(script, arg)
+
+    cap.evaluate_all_frames = _enter_transition  # type: ignore[method-assign]
+    rt.ensure_browser_started = lambda **kw: rt.cloud.get_status()  # type: ignore[method-assign]
+    orig_enter = rt.cloud.enter_game
+    rt.cloud.enter_game = lambda **kw: orig_enter(poll_interval=0.05, **kw)  # type: ignore[method-assign]
+    rt.ensure_ok_initialized = lambda: types.SimpleNamespace(get_task=lambda s: (types.SimpleNamespace(), False))  # type: ignore[method-assign]
+    rt._execute_single_ok_task = lambda ok_inst, sel: None  # type: ignore[method-assign]
+
+    rc = rt.run_tasks_blocking(["DailyTask"], account_tag="ef_u1", exit_browser_after=False, notify=False)
+    assert rc == EXIT_OK
+    assert seen_quota_before_game and seen_quota_before_game[0]["pass_days_left"] == 12
+    _, task_st = svc.handle_json("GET", "/api/task/status")
+    assert task_st["data"]["cloud_quota"]["remaining_minutes"] == 100
+
+    # 2. Early no_playtime abort BEFORE clicking Start Game closes browser cleanly
+    rt2 = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud2.json",
+        configs_dir=tmp_path / "configs2",
+        logs_dir=tmp_path / "logs2",
+    )
+    cap2 = _FakeCapture()
+    cap2.text = "通行证UID: 776655\n未开通畅玩卡\n免费时长 0分钟\n付费时长 0分钟\n开始游戏"
+    rt2._browser_capture = cap2  # type: ignore[assignment]
+    start_clicks: list[Any] = []
+    orig_eval2 = cap2.evaluate_all_frames
+
+    def _track_start(script: str, arg: Any = None):
+        if isinstance(arg, list) and "开始游戏" in arg:
+            start_clicks.append(arg)
+        return orig_eval2(script, arg)
+
+    cap2.evaluate_all_frames = _track_start  # type: ignore[method-assign]
+    rt2.ensure_browser_started = lambda **kw: rt2.cloud.get_status()  # type: ignore[method-assign]
+    stop_calls: list[str] = []
+    orig_stop = rt2.stop_browser
+
+    def _rec_stop(purpose: str = "all") -> None:
+        stop_calls.append(purpose)
+        orig_stop(purpose=purpose)
+
+    rt2.stop_browser = _rec_stop  # type: ignore[method-assign]
+    t0 = time.monotonic()
+    rc2 = rt2.run_tasks_blocking(["DailyTask"], account_tag="ef_zero", exit_browser_after=True, notify=False)
+    assert rc2 == EXIT_NO_PLAYTIME
+    assert (time.monotonic() - t0) < 2.0
+    assert start_clicks == []
+    assert "task" in stop_calls
+    assert rt2._browser_capture is None
+    st2 = rt2.get_task_status()
+    assert st2["last_result"] == "no_playtime"
+    assert st2["last_error"] == "云游戏无畅玩卡且可用游戏时长为 0，已自动停止任务"
+    assert st2["cloud_quota"]["exhausted"] is True
+    assert st2["running"] is False
+
+    # 3. Post-click zero-duration modal aborts immediately
+    rt3 = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud3.json",
+        configs_dir=tmp_path / "configs3",
+        logs_dir=tmp_path / "logs3",
+    )
+    cap3 = _FakeCapture()
+    cap3.text = "通行证UID: 554433\n开始游戏"
+    rt3._browser_capture = cap3  # type: ignore[assignment]
+    orig_eval3 = cap3.evaluate_all_frames
+
+    def _modal_on_click(script: str, arg: Any = None):
+        if isinstance(arg, list) and "开始游戏" in arg:
+            cap3.text = "通行证UID: 554433\n您的云游戏时长已耗尽，请购买时长"
+            return [{"url": cap3.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        return orig_eval3(script, arg)
+
+    cap3.evaluate_all_frames = _modal_on_click  # type: ignore[method-assign]
+    rt3.ensure_browser_started = lambda **kw: rt3.cloud.get_status()  # type: ignore[method-assign]
+    orig_enter3 = rt3.cloud.enter_game
+    rt3.cloud.enter_game = lambda **kw: orig_enter3(poll_interval=0.05, **kw)  # type: ignore[method-assign]
+    rc3 = rt3.run_tasks_blocking(["DailyTask"], account_tag="ef_modal", exit_browser_after=True, notify=False)
+    assert rc3 == EXIT_NO_PLAYTIME
+    assert rt3._browser_capture is None
+    assert rt3.get_task_status()["last_result"] == "no_playtime"
+    assert rt3.get_task_status()["cloud_quota"]["exhausted"] is True

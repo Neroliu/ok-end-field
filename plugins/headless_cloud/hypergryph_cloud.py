@@ -16,11 +16,15 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from plugins.headless_cloud import CloudLoginRequiredError, ServerMaintenanceError
+from plugins.headless_cloud import (
+    CloudLoginRequiredError,
+    CloudPlaytimeExhaustedError,
+    ServerMaintenanceError,
+)
 from plugins.headless_cloud.config_overlay import DEFAULT_MAINTENANCE_KEYWORDS
 from plugins.headless_cloud.headless_browser import sanitize_account_tag
 
@@ -194,6 +198,478 @@ def _extract_queue_info(text: str) -> dict[str, Any] | None:
     }
 
 
+CLOUD_NO_PLAYTIME_MESSAGE = "云游戏无畅玩卡且可用游戏时长为 0，已自动停止任务"
+
+_PASS_NAME_RE = r"(?:尊享畅玩卡|超级畅玩卡|云游戏畅玩卡|畅玩卡|体验卡|无限畅玩卡|无限畅玩会员|无限畅玩|畅玩会员|会员畅玩|月卡)"
+_PROMO_PREFIX_RE = re.compile(r"(?:立即|去|点击)?(?:开通|购买|充值|赠送|售价|立享|升级|解锁|享)\s*$")
+_PROMO_PRICE_SUFFIX_RE = re.compile(r"^\s*(?:仅需|仅售|只要|元|¥|￥|起|体验)")
+
+_PASS_DAYS_RE = re.compile(
+    rf"({_PASS_NAME_RE})[\s:：()（）\[\]【】]{{0,10}}(?:剩余|还剩|有效期剩余)\s*(\d{{1,4}})\s*天"
+)
+_PASS_BARE_DAYS_RE = re.compile(
+    rf"({_PASS_NAME_RE})[\s:：()（）\[\]【】]{{0,6}}(\d{{1,4}})\s*天(?:后到期|有效|剩余)?"
+)
+_PASS_EXPIRE_DATE_RE = re.compile(
+    rf"({_PASS_NAME_RE})[^\n]{{0,18}}?(?:有效期至|到期时间|到期日|有效至|至)\s*(\d{{4}})\s*[-/.年]\s*(\d{{1,2}})\s*[-/.月]\s*(\d{{1,2}})\s*日?"
+)
+_PASS_DATE_EXPIRE_RE = re.compile(
+    rf"({_PASS_NAME_RE})[^\n]{{0,14}}?(\d{{4}})\s*[-/.年]\s*(\d{{1,2}})\s*[-/.月]\s*(\d{{1,2}})\s*日?\s*(?:到期|过期|截止)"
+)
+_PASS_ACTIVE_WORD_RE = re.compile(
+    rf"({_PASS_NAME_RE})[\s:：()（）\[\]【】]{{0,8}}(已开通|生效中|使用中|有效期内|会员有效|有效|无限时长|不限时)"
+)
+_PASS_ACTIVE_BEFORE_RE = re.compile(
+    rf"(正在使用)[\s]{{0,4}}({_PASS_NAME_RE})"
+)
+_PASS_INACTIVE_AFTER_RE = re.compile(
+    rf"({_PASS_NAME_RE})[\s:：()（）\[\]【】]{{0,10}}(未开通|未购买|已过期|已到期|立即开通|去开通|点击开通|开通)"
+)
+_PASS_INACTIVE_BEFORE_RE = re.compile(
+    rf"(未开通|暂无|无|立即开通|去开通|点击开通|开通)[\s]{{0,4}}({_PASS_NAME_RE})"
+)
+
+_DUR_UNIT_RE = (
+    r"(?:\d{1,3}:\d{2}:\d{2}"
+    r"|\d+\s*天\s*\d+\s*(?:小时|时|h)\s*\d+\s*(?:分钟|分|m)"
+    r"|\d+\s*(?:小时|时|hrs?|h)\s*\d+\s*(?:分钟|分|mins?|m)(?:\s*\d+\s*(?:秒钟|秒|secs?|s))?"
+    r"|\d+\s*(?:小时|时|hrs?|h)"
+    r"|\d+\s*(?:分钟|分|mins?|m)"
+    r"|\d+\s*(?:秒钟|秒|secs?|s))"
+)
+_DUR_OR_ZERO_RE = rf"(?:{_DUR_UNIT_RE}|\d{{1,3}}:\d{{2}}(?=\s|$|[，。,、|/|;；)）])|0(?=\s|$|[，。,、|/|;；)）]))"
+
+_FREE_TIME_RE = re.compile(
+    rf"(?:每日免费时长|免费剩余时长|免费游戏时长|免费时长|赠送时长|体验时长|试玩时长|免费剩余)\s*[:：为]?\s*({_DUR_OR_ZERO_RE})",
+    re.IGNORECASE,
+)
+_PAID_TIME_RE = re.compile(
+    rf"(?:付费剩余时长|付费游戏时长|付费时长|购买时长|充值时长|计费时长|时长卡剩余|云币时长|协议点时长|付费剩余)\s*[:：为]?\s*({_DUR_OR_ZERO_RE})",
+    re.IGNORECASE,
+)
+_COIN_TIME_RE = re.compile(
+    rf"(?:鸣潮币|云币|协议点)\s*[:：]?\s*({_DUR_UNIT_RE})",
+    re.IGNORECASE,
+)
+_REMAIN_TIME_RE = re.compile(
+    rf"(?:剩余可用时长|总可用时长|可用游戏时长|剩余游戏时长|云游戏时长|可用时长|剩余时长|当前时长|剩余时间)\s*[:：为]?\s*({_DUR_OR_ZERO_RE})",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_ZERO_DURATION_MARKERS = (
+    "时长不足",
+    "游戏时长不足",
+    "云游戏时长不足",
+    "可用时长不足",
+    "剩余时长不足",
+    "剩余时长为0",
+    "剩余时长为 0",
+    "可用时长为0",
+    "可用时长为 0",
+    "可用游戏时长为0",
+    "可用游戏时长为 0",
+    "时长已用完",
+    "游戏时长已用完",
+    "时长已耗尽",
+    "可用时长已耗尽",
+    "请购买时长",
+    "请先购买时长",
+    "暂无可用时长",
+    "无可用时长",
+    "当前无可用时长",
+)
+_FREE_EXHAUSTED_MARKERS = (
+    "免费时长已用完",
+    "免费时长已耗尽",
+    "今日免费时长已用完",
+    "免费体验时长已用完",
+)
+
+_PROBE_QUOTA_EXTRA_JS = r"""() => {
+  const out = { extra_text: '' };
+  try {
+    const snippets = [];
+    const seen = new Set();
+    const isVis = (el) => {
+      if (!el) return false;
+      const st = window.getComputedStyle(el);
+      if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 1 && r.height > 1;
+    };
+    const nodes = Array.from(document.querySelectorAll(
+      '[class*="time"], [class*="quota"], [class*="card"], [class*="vip"], [class*="pass"], [class*="duration"], [class*="coin"]'
+    )).slice(0, 80);
+    for (const node of nodes) {
+      if (!isVis(node)) continue;
+      for (const attr of ['title', 'aria-label']) {
+        const av = (node.getAttribute && node.getAttribute(attr)) || '';
+        const clean = String(av).replace(/\s+/g, ' ').trim();
+        if (clean && clean.length <= 120 && !seen.has(clean)) {
+          seen.add(clean);
+          snippets.push(clean);
+        }
+      }
+    }
+    out.extra_text = snippets.join('\n');
+    const storages = [];
+    try { if (window.localStorage) storages.push(window.localStorage); } catch (e) {}
+    try { if (window.sessionStorage) storages.push(window.sessionStorage); } catch (e) {}
+    const scanObj = (obj, depth) => {
+      if (!obj || typeof obj !== 'object' || depth > 3) return;
+      for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        const lk = String(k).toLowerCase();
+        if (typeof v === 'boolean') {
+          if (lk === 'haspass' || lk === 'has_pass' || lk === 'isunlimited' || lk === 'passactive') {
+            out.has_pass = v;
+          }
+        } else if (typeof v === 'number' && Number.isFinite(v) && v >= 0) {
+          if (lk === 'freeminutes' || lk === 'free_minutes') out.free_minutes = v;
+          else if (lk === 'paidminutes' || lk === 'paid_minutes') out.paid_minutes = v;
+          else if (lk === 'remainminutes' || lk === 'remaining_minutes') out.remaining_minutes = v;
+          else if (lk === 'freeseconds' || lk === 'free_seconds') out.free_seconds = v;
+          else if (lk === 'paidseconds' || lk === 'paid_seconds') out.paid_seconds = v;
+          else if (lk === 'remainseconds' || lk === 'remaining_seconds') out.remaining_seconds = v;
+          else if (lk === 'passdaysleft' || lk === 'pass_days_left' || lk === 'carddaysleft') out.pass_days_left = v;
+        } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+          scanObj(v, depth + 1);
+        }
+      }
+    };
+    for (const st of storages) {
+      try {
+        const len = Math.min(st.length || 0, 60);
+        for (let i = 0; i < len; i += 1) {
+          const sk = st.key(i);
+          if (!sk) continue;
+          const lsk = String(sk).toLowerCase();
+          if (!/(quota|time|duration|pass|card|vip|cloud|user|account|hg|endfield)/.test(lsk)) continue;
+          const raw = st.getItem(sk);
+          if (!raw || raw.length > 32768 || raw[0] !== '{') continue;
+          try {
+            scanObj(JSON.parse(raw), 0);
+          } catch (e) {}
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  return out;
+}"""
+
+
+def default_cloud_quota(*, supported: bool = True) -> dict[str, Any]:
+    """Return the unified unchecked cloud_quota payload."""
+    return {
+        "supported": bool(supported),
+        "checked": False,
+        "has_pass": None,
+        "pass_name": "",
+        "pass_days_left": None,
+        "pass_expire_text": "",
+        "remaining_minutes": None,
+        "free_minutes": None,
+        "paid_minutes": None,
+        "remaining_text": "",
+        "can_play": None,
+        "exhausted": False,
+        "raw_summary": "",
+    }
+
+
+def _format_minutes_cn(minutes: int) -> str:
+    mins = max(0, int(minutes))
+    if mins == 0:
+        return "0分钟"
+    hours, rem = divmod(mins, 60)
+    if hours > 0 and rem > 0:
+        return f"{hours}小时{rem}分钟"
+    if hours > 0:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
+def _parse_duration_to_minutes(expr: str, *, allow_bare_zero: bool = False) -> int | None:
+    s = (expr or "").strip()
+    if not s:
+        return None
+    m_hms = re.fullmatch(r"(\d{1,3}):(\d{2}):(\d{2})", s)
+    if m_hms:
+        total_sec = int(m_hms.group(1)) * 3600 + int(m_hms.group(2)) * 60 + int(m_hms.group(3))
+        return 0 if total_sec == 0 else (total_sec + 59) // 60
+    m_hm = re.fullmatch(r"(\d{1,3}):(\d{2})", s)
+    if m_hm:
+        return int(m_hm.group(1)) * 60 + int(m_hm.group(2))
+    m_units = re.fullmatch(
+        r"(?:(\d+)\s*天)?\s*(?:(\d+)\s*(?:小时|时|hrs?|h))?\s*(?:(\d+)\s*(?:分钟|分|mins?|m))?\s*(?:(\d+)\s*(?:秒钟|秒|secs?|s))?",
+        s,
+        re.IGNORECASE,
+    )
+    if m_units and any(g is not None for g in m_units.groups()):
+        days = int(m_units.group(1) or 0)
+        hours = int(m_units.group(2) or 0)
+        mins = int(m_units.group(3) or 0)
+        secs = int(m_units.group(4) or 0)
+        total_sec = days * 86400 + hours * 3600 + mins * 60 + secs
+        return 0 if total_sec == 0 else (total_sec + 59) // 60
+    if allow_bare_zero and re.fullmatch(r"0(?:\.0+)?", s):
+        return 0
+    return None
+
+
+def _coerce_nonneg_minutes(val: Any, *, is_seconds: bool = False) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num < 0:
+        return None
+    if is_seconds:
+        sec = int(round(num))
+        return 0 if sec == 0 else (sec + 59) // 60
+    return int(round(num))
+
+
+def parse_cloud_quota_from_text(text: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Parse pass status and remaining playtime into the unified ``cloud_quota`` schema."""
+    quota = default_cloud_quota(supported=True)
+    extra_dict = extra if isinstance(extra, dict) else {}
+    parts: list[str] = []
+    if isinstance(text, str) and text.strip():
+        parts.append(text)
+    extra_text = extra_dict.get("extra_text")
+    if isinstance(extra_text, str) and extra_text.strip():
+        parts.append(extra_text)
+    raw_combined = "\n".join(parts)
+    norm_lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in raw_combined.splitlines()]
+    combined = "\n".join(ln for ln in norm_lines if ln)
+
+    snippets: list[str] = []
+    has_pass: bool | None = None
+    pass_name = ""
+    pass_days_left: int | None = None
+    pass_expire_text = ""
+
+    # 1. Active pass detection
+    m_days = _PASS_DAYS_RE.search(combined)
+    if m_days:
+        has_pass = True
+        pass_name = m_days.group(1)
+        pass_days_left = int(m_days.group(2))
+        pass_expire_text = f"剩余{pass_days_left}天"
+        snippets.append(m_days.group(0).replace("\n", " ").strip())
+
+    if has_pass is None:
+        for m_exp in list(_PASS_EXPIRE_DATE_RE.finditer(combined)) + list(_PASS_DATE_EXPIRE_RE.finditer(combined)):
+            try:
+                exp_date = date(int(m_exp.group(2)), int(m_exp.group(3)), int(m_exp.group(4)))
+            except ValueError:
+                continue
+            delta = (exp_date - datetime.now().date()).days
+            pass_name = m_exp.group(1)
+            if delta >= 0:
+                has_pass = True
+                pass_days_left = delta
+                pass_expire_text = f"有效期至{exp_date.isoformat()}"
+            else:
+                has_pass = False
+                pass_days_left = 0
+                pass_expire_text = f"已过期({exp_date.isoformat()})"
+            snippets.append(m_exp.group(0).replace("\n", " ").strip())
+            break
+
+    if has_pass is None:
+        for m_bd in _PASS_BARE_DAYS_RE.finditer(combined):
+            prefix = combined[max(0, m_bd.start() - 10):m_bd.start()]
+            suffix = combined[m_bd.end():min(len(combined), m_bd.end() + 10)]
+            if _PROMO_PREFIX_RE.search(prefix) or _PROMO_PRICE_SUFFIX_RE.search(suffix):
+                continue
+            has_pass = True
+            pass_name = m_bd.group(1)
+            pass_days_left = int(m_bd.group(2))
+            pass_expire_text = f"剩余{pass_days_left}天"
+            snippets.append(m_bd.group(0).replace("\n", " ").strip())
+            break
+
+    if has_pass is None:
+        for m_act in _PASS_ACTIVE_WORD_RE.finditer(combined):
+            prefix = combined[max(0, m_act.start() - 10):m_act.start()]
+            if _PROMO_PREFIX_RE.search(prefix):
+                continue
+            has_pass = True
+            pass_name = m_act.group(1)
+            pass_expire_text = m_act.group(2)
+            snippets.append(m_act.group(0).replace("\n", " ").strip())
+            break
+
+    if has_pass is None:
+        m_act_b = _PASS_ACTIVE_BEFORE_RE.search(combined)
+        if m_act_b:
+            has_pass = True
+            pass_name = m_act_b.group(2)
+            pass_expire_text = "生效中"
+            snippets.append(m_act_b.group(0).replace("\n", " ").strip())
+
+    # 2. Inactive / no-pass detection
+    if has_pass is None:
+        m_inact = _PASS_INACTIVE_AFTER_RE.search(combined)
+        if m_inact:
+            has_pass = False
+            pass_name = m_inact.group(1)
+            status_word = m_inact.group(2)
+            pass_expire_text = "已过期" if status_word in ("已过期", "已到期") else "未开通"
+            snippets.append(m_inact.group(0).replace("\n", " ").strip())
+        else:
+            m_inact_b = _PASS_INACTIVE_BEFORE_RE.search(combined)
+            if m_inact_b:
+                has_pass = False
+                pass_name = m_inact_b.group(2)
+                pass_expire_text = "未开通"
+                snippets.append(m_inact_b.group(0).replace("\n", " ").strip())
+
+    # 3. Playtime parsing
+    free_minutes: int | None = None
+    paid_minutes: int | None = None
+    remaining_minutes: int | None = None
+
+    m_free = _FREE_TIME_RE.search(combined)
+    if m_free:
+        free_minutes = _parse_duration_to_minutes(m_free.group(1), allow_bare_zero=True)
+        if free_minutes is not None:
+            snippets.append(m_free.group(0).replace("\n", " ").strip())
+
+    m_paid = _PAID_TIME_RE.search(combined) or _COIN_TIME_RE.search(combined)
+    if m_paid:
+        paid_minutes = _parse_duration_to_minutes(m_paid.group(1), allow_bare_zero=True)
+        if paid_minutes is not None:
+            snippets.append(m_paid.group(0).replace("\n", " ").strip())
+
+    m_rem = _REMAIN_TIME_RE.search(combined)
+    if m_rem:
+        remaining_minutes = _parse_duration_to_minutes(m_rem.group(1), allow_bare_zero=True)
+        if remaining_minutes is not None:
+            snippets.append(m_rem.group(0).replace("\n", " ").strip())
+
+    # 4. Merge structured extra probe values
+    if isinstance(extra_dict.get("has_pass"), bool) and has_pass is None:
+        has_pass = extra_dict["has_pass"]
+        if not pass_name:
+            pass_name = str(extra_dict.get("pass_name") or ("畅玩卡" if has_pass else ""))
+    if pass_days_left is None and extra_dict.get("pass_days_left") is not None and not isinstance(extra_dict.get("pass_days_left"), bool):
+        try:
+            d_val = int(extra_dict["pass_days_left"])
+            if d_val >= 0:
+                pass_days_left = d_val
+                if not pass_expire_text:
+                    pass_expire_text = f"剩余{d_val}天"
+                if has_pass is None and d_val > 0:
+                    has_pass = True
+                    if not pass_name:
+                        pass_name = str(extra_dict.get("pass_name") or "畅玩卡")
+        except (TypeError, ValueError):
+            pass
+    if not pass_expire_text and isinstance(extra_dict.get("pass_expire_text"), str):
+        pass_expire_text = extra_dict["pass_expire_text"].strip()
+
+    if free_minutes is None:
+        free_minutes = _coerce_nonneg_minutes(extra_dict.get("free_minutes"))
+    if free_minutes is None:
+        free_minutes = _coerce_nonneg_minutes(extra_dict.get("free_seconds"), is_seconds=True)
+    if paid_minutes is None:
+        paid_minutes = _coerce_nonneg_minutes(extra_dict.get("paid_minutes"))
+    if paid_minutes is None:
+        paid_minutes = _coerce_nonneg_minutes(extra_dict.get("paid_seconds"), is_seconds=True)
+    if remaining_minutes is None:
+        remaining_minutes = _coerce_nonneg_minutes(extra_dict.get("remaining_minutes"))
+    if remaining_minutes is None:
+        remaining_minutes = _coerce_nonneg_minutes(extra_dict.get("remaining_seconds"), is_seconds=True)
+
+    if free_minutes is not None or paid_minutes is not None:
+        part_sum = (free_minutes or 0) + (paid_minutes or 0)
+        if remaining_minutes is None:
+            remaining_minutes = part_sum
+        else:
+            remaining_minutes = max(remaining_minutes, part_sum)
+
+    # 5. Explicit zero-duration prompts
+    explicit_prompt_hit = ""
+    for marker in _EXPLICIT_ZERO_DURATION_MARKERS:
+        if marker in combined:
+            explicit_prompt_hit = marker
+            break
+    if not explicit_prompt_hit and extra_dict.get("zero_duration_prompt"):
+        explicit_prompt_hit = str(extra_dict.get("zero_duration_prompt"))
+
+    free_exhausted_hit = ""
+    for marker in _FREE_EXHAUSTED_MARKERS:
+        if marker in combined:
+            free_exhausted_hit = marker
+            break
+
+    if explicit_prompt_hit:
+        snippets.append(explicit_prompt_hit)
+    elif free_exhausted_hit:
+        snippets.append(free_exhausted_hit)
+
+    # 6. Compute checked, exhausted (zero-false-positive), and can_play
+    checked = any(
+        (
+            has_pass is not None,
+            remaining_minutes is not None,
+            free_minutes is not None,
+            paid_minutes is not None,
+            bool(explicit_prompt_hit),
+            bool(free_exhausted_hit),
+        )
+    )
+
+    exhausted = False
+    if checked and has_pass is not True:
+        if explicit_prompt_hit:
+            exhausted = True
+            if remaining_minutes is None:
+                remaining_minutes = 0
+        elif free_exhausted_hit and (remaining_minutes is None or remaining_minutes == 0):
+            exhausted = True
+            if remaining_minutes is None:
+                remaining_minutes = 0
+        elif has_pass is False and remaining_minutes == 0:
+            exhausted = True
+
+    can_play: bool | None = None
+    if exhausted:
+        can_play = False
+    elif has_pass is True or (remaining_minutes is not None and remaining_minutes > 0):
+        can_play = True
+
+    remaining_text = _format_minutes_cn(remaining_minutes) if remaining_minutes is not None else ""
+    dedup_snippets: list[str] = []
+    for sn in snippets:
+        if sn and sn not in dedup_snippets:
+            dedup_snippets.append(sn)
+
+    quota.update(
+        {
+            "supported": True,
+            "checked": checked,
+            "has_pass": has_pass,
+            "pass_name": pass_name,
+            "pass_days_left": pass_days_left,
+            "pass_expire_text": pass_expire_text,
+            "remaining_minutes": remaining_minutes,
+            "free_minutes": free_minutes,
+            "paid_minutes": paid_minutes,
+            "remaining_text": remaining_text,
+            "can_play": can_play,
+            "exhausted": exhausted,
+            "raw_summary": " | ".join(dedup_snippets)[:240],
+        }
+    )
+    return quota
+
+
 class HypergryphCloudManager:
     """Manages 《云·终末地》 login, queue, game entry, session persistence, and maintenance detection."""
 
@@ -217,6 +693,7 @@ class HypergryphCloudManager:
         self.url: str = ""
         self.queue_info: dict[str, Any] | None = None
         self.maintenance_info: dict[str, Any] | None = None
+        self.cloud_quota: dict[str, Any] = default_cloud_quota()
         self.last_checked_at: float = 0.0
         self._last_login_stage: str = "idle"
         self._last_login_error: str = ""
@@ -250,6 +727,7 @@ class HypergryphCloudManager:
                 "detail": self.detail,
                 "queue": self.queue_info,
                 "maintenance": self.maintenance_info,
+                "cloud_quota": dict(self.cloud_quota),
                 "last_checked_at": self.last_checked_at,
                 "login_stage": self._last_login_stage,
                 "login_error": self._last_login_error,
@@ -388,15 +866,43 @@ class HypergryphCloudManager:
             if main_text:
                 frame_texts.append(main_text)
 
-        combined_text = _normalize_text("\n".join(frame_texts))
+        raw_text = "\n".join(frame_texts)
+        combined_text = _normalize_text(raw_text)
         return {
             "connected": True,
             "url": url,
             "has_stream": has_stream,
             "auth": auth,
             "main_text": _normalize_text(main_text),
+            "raw_text": raw_text,
             "combined_text": combined_text,
         }
+
+    def _probe_quota_extra(self, cap: Any) -> dict[str, Any]:
+        eval_fn = getattr(cap, "evaluate_js", None)
+        if not callable(eval_fn):
+            return {}
+        try:
+            res = eval_fn(_PROBE_QUOTA_EXTRA_JS)
+            return res if isinstance(res, dict) else {}
+        except Exception:
+            return {}
+
+    def _update_cloud_quota(self, text: str, *, logged_in: bool, in_game: bool = False) -> dict[str, Any]:
+        if not logged_in:
+            q = default_cloud_quota()
+            with self._lock:
+                self.cloud_quota = q
+            return dict(q)
+        cap = self._capture()
+        extra = self._probe_quota_extra(cap) if (cap is not None and not in_game) else {}
+        parsed = parse_cloud_quota_from_text(text, extra=extra)
+        with self._lock:
+            if parsed.get("checked"):
+                self.cloud_quota = parsed
+            elif not in_game and not self.cloud_quota.get("checked"):
+                self.cloud_quota = parsed
+            return dict(self.cloud_quota)
 
     def _has_login_dialog_visible(self) -> bool:
         cap = self._capture()
@@ -420,12 +926,14 @@ class HypergryphCloudManager:
                 self.state = "stopped"
                 self.detail = "浏览器未启动"
                 self.queue_info = None
+                self.cloud_quota = default_cloud_quota()
                 self.last_checked_at = time.time()
             return self.get_status()
 
         snap = self._collect_page_snapshot()
         url = snap.get("url", "")
         text = snap.get("combined_text", "")
+        raw_text = snap.get("raw_text", "") or text
         has_stream = bool(snap.get("has_stream"))
         auth = snap.get("auth") or {}
 
@@ -438,6 +946,7 @@ class HypergryphCloudManager:
 
         # 2. Live WebRTC game stream active
         if has_stream:
+            self._update_cloud_quota(raw_text, logged_in=True, in_game=True)
             with self._lock:
                 self.state = "in_game"
                 self.url = url
@@ -449,6 +958,7 @@ class HypergryphCloudManager:
         # 3. Queue state
         q_info = _extract_queue_info(text)
         if q_info is not None:
+            self._update_cloud_quota(raw_text, logged_in=True, in_game=False)
             with self._lock:
                 self.state = "in_queue"
                 self.url = url
@@ -483,6 +993,7 @@ class HypergryphCloudManager:
             or unauth_landing_hit
             or (login_prompt_hit and "退出登录" not in text)
         ):
+            self._update_cloud_quota("", logged_in=False)
             with self._lock:
                 self.state = "need_login"
                 self.url = url
@@ -493,6 +1004,7 @@ class HypergryphCloudManager:
 
         # 5. Logged-in lobby
         if lobby_auth_hit or has_token:
+            self._update_cloud_quota(raw_text, logged_in=True, in_game=False)
             with self._lock:
                 self.state = "logged_in_lobby"
                 self.url = url
@@ -582,10 +1094,25 @@ class HypergryphCloudManager:
         timeout: float | None = None,
         stop_event: threading.Event | None = None,
         account_tag: str = "default",
+        poll_interval: float = 1.5,
+        on_quota: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
             raise RuntimeError("无头浏览器尚未启动")
+
+        def _check_and_report_quota(st_obj: dict[str, Any]) -> None:
+            q = st_obj.get("cloud_quota")
+            if not isinstance(q, dict):
+                with self._lock:
+                    q = dict(self.cloud_quota)
+            if q.get("checked") and callable(on_quota):
+                try:
+                    on_quota(dict(q))
+                except Exception as cb_err:
+                    logger.debug("on_quota callback failed: %s", cb_err)
+            if q.get("exhausted") is True:
+                raise CloudPlaytimeExhaustedError(CLOUD_NO_PLAYTIME_MESSAGE, cloud_quota=q)
 
         cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
         max_wait = float(timeout if timeout is not None else cloud_cfg.get("queue_timeout", 3600))
@@ -608,17 +1135,19 @@ class HypergryphCloudManager:
                     screenshot_path=str(info.get("screenshot_path") or ""),
                 )
 
+            if state == "need_login":
+                raise CloudLoginRequiredError("《云·终末地》登录态不存在或已过期，请先通过 Web 控制台扫码或手机号登录")
+
+            _check_and_report_quota(st)
+
             if state == "in_game":
                 self.save_session_snapshot(account_tag=account_tag)
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《云·终末地》"}
 
-            if state == "need_login":
-                raise CloudLoginRequiredError("《云·终末地》登录态不存在或已过期，请先通过 Web 控制台扫码或手机号登录")
-
             # Dismiss transient prompts / resume queue / ready-to-enter
             if self._dismiss_transient_modals():
-                time.sleep(1.0)
+                time.sleep(min(1.0, max(0.05, float(poll_interval))))
                 continue
 
             if state == "logged_in_lobby":
@@ -637,7 +1166,7 @@ class HypergryphCloudManager:
                     self._click_text_button(["开始游戏", "重新加载"])
                     loading_since = time.monotonic()
 
-            time.sleep(1.5)
+            time.sleep(max(0.05, float(poll_interval)))
 
         return {"ok": False, "state": self.state, "message": f"等待进入《云·终末地》超时 ({int(max_wait)}s)"}
 
@@ -1066,6 +1595,7 @@ class HypergryphCloudManager:
             "captcha": {"active": bool(captcha_box), "box": captcha_box, "hint": "请完成人机滑块/点选验证" if captcha_box else ""},
             "sms_countdown": 0,
             "error_message": self._last_login_error,
+            "cloud_quota": dict(st.get("cloud_quota") or default_cloud_quota()),
             "message": (
                 "已登录"
                 if logged_in
