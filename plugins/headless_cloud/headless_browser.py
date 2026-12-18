@@ -1274,6 +1274,64 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         result = self._run_quietly(_act(), timeout=10.0)
         return result if isinstance(result, bytes) else None
 
+    @staticmethod
+    def _is_auth_signal_key(key: Any) -> bool:
+        auth_hints = (
+            "token",
+            "auth",
+            "jwt",
+            "oauth",
+            "hg_token",
+            "u8_token",
+            "uid",
+            "userid",
+            "user_id",
+            "userinfo",
+            "user_info",
+            "account",
+            "session",
+        )
+        non_auth_hints = (
+            "welink_cloud_game_uuid",
+            "grayscale",
+            "telemetry",
+            "sentry",
+            "analytics",
+            "ga4",
+            "eventlog",
+            "red-dot",
+            "red_dot",
+            "dismissed",
+            "cloud_startup_diagnostics",
+            "client_id",
+            "clientid",
+            "deviceid",
+            "device_id",
+            "trackingcode",
+            "fingerprint",
+            "uuid",
+            "distinct_id",
+            "hm_lvt",
+            "hm_lpvt",
+            "sensors",
+            "lang",
+            "theme",
+            "setting",
+            "config",
+            "guide",
+            "agree",
+            "history",
+            "last_login",
+            "login_type",
+            "startup_diagnostics",
+            "webp_support",
+            "debug-resize",
+        )
+        name = str(key).lower()
+        if name == "fp" or any(hint in name for hint in non_auth_hints):
+            return False
+        return any(hint in name for hint in auth_hints)
+
     def get_auth_signals(self) -> dict[str, Any]:
         empty = {
             "has_token": False,
@@ -1286,52 +1344,6 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             return empty
 
         async def _act() -> dict[str, Any]:
-            auth_hints = (
-                "token",
-                "auth",
-                "jwt",
-                "oauth",
-                "hg_token",
-                "u8_token",
-                "uid",
-                "userid",
-                "user_id",
-                "userinfo",
-                "user_info",
-                "account",
-                "session",
-            )
-            non_auth_hints = (
-                "welink_cloud_game_uuid",
-                "deviceid",
-                "device_id",
-                "trackingcode",
-                "fingerprint",
-                "uuid",
-                "distinct_id",
-                "hm_lvt",
-                "hm_lpvt",
-                "sensors",
-                "lang",
-                "theme",
-                "setting",
-                "config",
-                "guide",
-                "agree",
-                "history",
-                "last_login",
-                "login_type",
-                "startup_diagnostics",
-                "webp_support",
-                "debug-resize",
-            )
-
-            def _is_auth_key(key: Any) -> bool:
-                name = str(key).lower()
-                if name == "fp" or any(hint in name for hint in non_auth_hints):
-                    return False
-                return any(hint in name for hint in auth_hints)
-
             cookie_keys: list[str] = []
             try:
                 cookies = await self.browser.cookies()
@@ -1347,7 +1359,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 if not name or value is None or str(value) == "":
                     continue
                 key = str(name)
-                if _is_auth_key(key) and key not in cookie_keys:
+                if self._is_auth_signal_key(key) and key not in cookie_keys:
                     cookie_keys.append(key)
 
             storage_keys: list[str] = []
@@ -1366,6 +1378,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                                 const value = store.getItem(key);
                                 if (value !== null && value !== '') out.keys.push(key);
                             }
+                            const userRaw = store.getItem('cloud-game-web:user');
+                            if (userRaw) {
+                                try {
+                                    const parsed = JSON.parse(userRaw);
+                                    if (parsed && (parsed.isLogin === true || String(parsed.isLogin).toLowerCase() === 'true')) {
+                                        out.has_sdk_token = true;
+                                    }
+                                } catch (e) {}
+                            }
                         } catch (e) {}
                         return out;
                     }"""
@@ -1376,9 +1397,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             if isinstance(store_info, dict):
                 has_sdk_token = bool(store_info.get("has_sdk_token"))
                 cuid = str(store_info.get("cuid") or "")
+                if has_sdk_token:
+                    storage_keys.append("cloud-game-web:user:isLogin")
                 for raw_key in store_info.get("keys") or []:
                     key = str(raw_key)
-                    if _is_auth_key(key) and key not in storage_keys:
+                    if self._is_auth_signal_key(key) and key not in storage_keys:
                         storage_keys.append(key)
 
             has_hg_auth = bool(has_sdk_token or cookie_keys or storage_keys)

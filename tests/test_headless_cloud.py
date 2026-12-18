@@ -1152,3 +1152,343 @@ def test_pickle_lock_safe_catalog_nonblocking_status_and_stop_cleanup(tmp_path: 
     assert rc != 0
     assert cleanup_events == ["stop_browser", "shutdown_ok"]
     assert rt3.get_task_status()["running"] is False
+
+
+def test_auth_signals_rejects_grayscale_uid_and_parses_cloud_web_is_login():
+    """Regression: hg_sdk_entry.js writes HG_WEB_SDK_GRAYSCALE_UID & HG_ACCOUNT_SDK_GRAYSCALE_UID
+    on every brand-new unauthenticated browser profile; get_auth_signals() must NOT treat them as tokens,
+    and MUST detect cloud-game-web:user {"isLogin":"true"} as has_sdk_token=True.
+    """
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    for non_auth in (
+        "HG_WEB_SDK_GRAYSCALE_UID",
+        "HG_ACCOUNT_SDK_GRAYSCALE_UID",
+        "HG_WEB_SDK_GRAYSCALE_CONFIG",
+        "HG_ACCOUNT_SDK_GRAYSCALE_CONFIG",
+        "cloud-game-web:download-red-dot-dismissed-at-by-hgid",
+        "cloud-game-web:user",
+        "GA4_CLIENT_ID",
+        "#eventLogDeviceId",
+        "welink_cloud_game_uuid",
+        "fp",
+    ):
+        assert HeadlessBrowserCaptureMethod._is_auth_signal_key(non_auth) is False, non_auth
+
+    for auth_key in ("ACCOUNT", "hg_token", "u8_token", "oauth_token", "user_session"):
+        assert HeadlessBrowserCaptureMethod._is_auth_signal_key(auth_key) is True, auth_key
+
+    # Full get_auth_signals() async path with mocked Playwright browser/page
+    class _MockBrowser:
+        def __init__(self, cookies: list[dict[str, str]]):
+            self._cookies = cookies
+
+        async def cookies(self):
+            return list(self._cookies)
+
+    class _MockPage:
+        def __init__(self, store_info: dict[str, Any]):
+            self._store_info = store_info
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def evaluate(self, _script: str):
+            return dict(self._store_info)
+
+    cap = HeadlessBrowserCaptureMethod({}, exit_event=None)
+    try:
+        # 1. Fresh unauthenticated profile (only grayscale UIDs + empty cloud-game-web:user)
+        cap.browser = _MockBrowser([{"name": "_ga", "value": "GA1.1.123"}])
+        cap.page = _MockPage({
+            "keys": ["HG_WEB_SDK_GRAYSCALE_UID", "HG_ACCOUNT_SDK_GRAYSCALE_UID", "cloud-game-web:user"],
+            "has_sdk_token": False,
+            "cuid": "",
+        })
+        sig_unauth = cap.get_auth_signals()
+        assert sig_unauth["has_token"] is False
+        assert sig_unauth["has_sdk_token"] is False
+        assert sig_unauth["storage_keys"] == []
+        assert sig_unauth["cookie_keys"] == []
+
+        # 2. Authenticated via cloud-game-web:user {"isLogin":"true"}
+        cap.page = _MockPage({
+            "keys": ["HG_WEB_SDK_GRAYSCALE_UID", "cloud-game-web:user"],
+            "has_sdk_token": True,
+            "cuid": "",
+        })
+        sig_sdk = cap.get_auth_signals()
+        assert sig_sdk["has_token"] is True
+        assert sig_sdk["has_sdk_token"] is True
+        assert "cloud-game-web:user:isLogin" in sig_sdk["storage_keys"]
+
+        # 3. Authenticated via Hypergryph ACCOUNT cookie
+        cap.browser = _MockBrowser([{"name": "ACCOUNT", "value": "secret-cookie"}])
+        cap.page = _MockPage({"keys": ["HG_WEB_SDK_GRAYSCALE_UID"], "has_sdk_token": False, "cuid": ""})
+        sig_cookie = cap.get_auth_signals()
+        assert sig_cookie["has_token"] is True
+        assert sig_cookie["cookie_keys"] == ["ACCOUNT"]
+    finally:
+        cap.close()
+
+
+def test_hypergryph_unauth_landing_and_modal_never_report_logged_in(tmp_path: Path):
+    """Regression: unauthenticated landing page (which renders '下载游戏' + '开始游戏') and open login modals
+    must ALWAYS report state='need_login' / logged_in=False, and enter_game() must raise CloudLoginRequiredError.
+    """
+    cap = _FakeCapture()
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # 1. Brand-new unauthenticated desktop landing page
+    cap.auth = {"has_token": False, "has_sdk_token": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+    cap.text = "首页 更多 下载 公告 问题反馈 分享 用户中心 下载游戏 开始游戏"
+    cap.qr_present = False
+    st1 = mgr.inspect_state()
+    assert st1["state"] == "need_login"
+    assert st1["logged_in"] is False
+    ls1 = mgr.login_status()
+    assert ls1["logged_in"] is False
+    assert ls1["state"] == "need_login"
+
+    # enter_game() must fail fast with CloudLoginRequiredError instead of clicking 开始游戏 forever
+    try:
+        mgr.enter_game(timeout=5.0)
+        raise AssertionError("Expected CloudLoginRequiredError on unauthenticated landing page")
+    except CloudLoginRequiredError:
+        pass
+
+    # 2. Stale cookie present (has_token=True, has_sdk_token=False) on unauthenticated landing page ('下载游戏'+'开始游戏')
+    cap.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap.text = "首页 更多 下载游戏 开始游戏 用户中心"
+    st2 = mgr.inspect_state()
+    assert st2["state"] == "need_login"
+    assert st2["logged_in"] is False
+
+    # 3. Login modal open OVER the landing page (where '开始游戏' still appears in background body.innerText)
+    cap.text = "首页 下载游戏 开始游戏 请输入手机号 发送验证码 密码登录 扫码登录更方便"
+    st3 = mgr.inspect_state()
+    assert st3["state"] == "need_login"
+    assert st3["logged_in"] is False
+
+    # 4. Login modal detected via DOM selector even if text hasn't matched
+    cap.text = "首页 开始游戏"
+    cap.has_visible_selector_in_frames = lambda sels, **kw: {  # type: ignore[method-assign]
+        "found": any("normalLogin" in s for s in (sels if isinstance(sels, list) else [sels])),
+        "selector": "[class*='normalLogin']",
+        "frame_url": cap.url,
+    }
+    st4 = mgr.inspect_state()
+    assert st4["state"] == "need_login"
+    assert st4["logged_in"] is False
+
+    # 5. Genuinely logged-in lobby (no modal, w3 authenticated markers + isLogin token)
+    cap.has_visible_selector_in_frames = lambda sels, **kw: {"found": False, "selector": "", "frame_url": ""}  # type: ignore[method-assign]
+    cap.auth = {"has_token": True, "has_sdk_token": True, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": ["cloud-game-web:user:isLogin"]}
+    cap.text = "首页 更多 通行证UID：10001234 未开通畅玩卡 免费时长 600分钟 付费时长 0分钟 开始游戏"
+    st5 = mgr.inspect_state()
+    assert st5["state"] == "logged_in_lobby"
+    assert st5["logged_in"] is True
+    ls5 = mgr.login_status()
+    assert ls5["logged_in"] is True
+    assert ls5["stage"] == "logged_in"
+
+
+def test_hypergryph_desktop_qr_switch_placeholder_rejection_and_post_routes(tmp_path: Path):
+    """Regression:
+    1. POST /api/cloudgame/login/qrcode/start and /refresh return 200 (never 404) with logged_in=False.
+    2. Desktop QR flow opens login modal ('开始游戏'), then clicks '[class*=qrcodeBtn]' to enter scanLogin.
+    3. 1x1 transparent PNG placeholder (hg-account-web-sdk's le.gK) is rejected by login_get_qrcode_image().
+    4. Captcha interact supports CloudGameUID ratio-based drag and multi-point clicks.
+    """
+    import base64
+
+    class _InteractiveQrCapture(_FakeCapture):
+        def __init__(self) -> None:
+            super().__init__()
+            self.auth = {"has_token": False, "has_sdk_token": False, "cuid": "", "cookie_keys": [], "storage_keys": []}
+            self.text = "首页 下载游戏 开始游戏 用户中心"
+            self.modal_open = False
+            self.scan_view = False
+            self.qr_ready = False
+            self.qr_data_url = ""
+            self.clicked_selectors: list[str] = []
+            self.clicked_text_labels: list[str] = []
+
+        def evaluate_all_frames(self, script: str, arg: Any = None) -> list[dict[str, Any]]:
+            if "document.body.innerText" in script:
+                return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": self.text}]
+            if "qrHints" in script:
+                if self.qr_ready:
+                    return [{
+                        "url": self.url,
+                        "is_main": True,
+                        "offset": [0, 0],
+                        "result": {
+                            "tag": "IMG",
+                            "x": 800,
+                            "y": 400,
+                            "width": 228,
+                            "height": 228,
+                            "data_url": self.qr_data_url,
+                            "expired": "二维码已过期" in self.text,
+                            "scanned": "扫码成功" in self.text,
+                        },
+                    }]
+                return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": None}]
+            if "getBoundingClientRect" in script and isinstance(arg, list) and any("geetest" in str(x) for x in arg):
+                if self.captcha_present:
+                    return [{
+                        "url": self.url,
+                        "is_main": True,
+                        "offset": [0, 0],
+                        "result": {"selector": ".geetest_box", "x": 200, "y": 100, "width": 400, "height": 200},
+                    }]
+                return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": None}]
+            # _click_text_button
+            if isinstance(arg, list):
+                if "开始游戏" in arg and not self.modal_open:
+                    self.modal_open = True
+                    self.text = "首页 下载游戏 开始游戏 请输入手机号 发送验证码 密码登录 扫码登录更方便"
+                    self.clicked_text_labels.append("开始游戏")
+                    return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": {"clicked": True, "label": "开始游戏"}}]
+                if "点击刷新" in arg or "刷新" in arg:
+                    self.text = "首页 下载游戏 开始游戏 支持 App： 扫描二维码"
+                    self.qr_ready = True
+                    self.clicked_text_labels.append("刷新")
+                    return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": {"clicked": True, "label": "刷新"}}]
+            return [{"url": self.url, "is_main": True, "offset": [0, 0], "result": {"clicked": False, "label": ""}}]
+
+        def has_visible_selector_in_frames(self, selectors: Any, **kwargs: Any) -> dict[str, Any]:
+            sels = selectors if isinstance(selectors, list) else [selectors]
+            if self.scan_view and any("scanLogin" in str(s) for s in sels):
+                return {"found": True, "selector": "[class*='scanLogin']", "frame_url": self.url}
+            if self.modal_open and any("normalLogin" in str(s) for s in sels):
+                return {"found": True, "selector": "[class*='normalLogin']", "frame_url": self.url}
+            return {"found": False, "selector": "", "frame_url": ""}
+
+        def find_frame_and_click(self, selectors: Any, **kwargs: Any) -> dict[str, Any]:
+            sels = selectors if isinstance(selectors, list) else [selectors]
+            if self.modal_open and any("qrcodeBtn" in str(s) for s in sels):
+                self.scan_view = True
+                self.qr_ready = True
+                self.text = "首页 下载游戏 开始游戏 请使用以下 App 扫描二维码 支持 App："
+                self.clicked_selectors.append("[class*='qrcodeBtn']")
+                return {"ok": True, "clicked": True, "already_checked": False, "selector": "[class*='qrcodeBtn']", "frame_url": self.url}
+            if self.scan_view and any("back" in str(s) for s in sels):
+                self.scan_view = False
+                self.qr_ready = False
+                self.clicked_selectors.append("back")
+                return {"ok": True, "clicked": True, "already_checked": False, "selector": "[class*='back']", "frame_url": self.url}
+            if self.scan_view and any("statusWrapper" in str(s) for s in sels) and "二维码已过期" in self.text:
+                self.text = "首页 下载游戏 开始游戏 请使用以下 App 扫描二维码 支持 App："
+                self.qr_ready = True
+                self.clicked_selectors.append("statusWrapper")
+                return {"ok": True, "clicked": True, "already_checked": False, "selector": "[class*='statusWrapper']", "frame_url": self.url}
+            return {"ok": False, "clicked": False, "already_checked": False, "selector": "", "frame_url": ""}
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    cap = _InteractiveQrCapture()
+    cap.account_tag = "acc_qr"
+    rt._browser_capture = cap  # type: ignore[assignment]
+    svc = HeadlessApiService(rt, access_token="qr-secret")
+    hdr = "Bearer qr-secret"
+
+    # OpenAPI includes new POST QR endpoints
+    code, spec = svc.handle_json("GET", "/openapi.json")
+    assert code == 200
+    assert "/api/cloudgame/login/qrcode/start" in spec["paths"]
+    assert "/api/cloudgame/login/qrcode/refresh" in spec["paths"]
+
+    # 1. POST /api/cloudgame/login/qrcode/start opens modal -> clicks desktop qrcodeBtn -> returns QR ready + logged_in=False
+    code, res = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/qrcode/start",
+        body={"account_tag": "acc_qr", "timeout": 3.0},
+        auth_header=hdr,
+    )
+    assert code == 200
+    assert res["success"] is True
+    assert res["data"]["available"] is True
+    assert res["data"]["logged_in"] is False
+    assert res["data"]["stage"] == "qrcode_ready"
+    assert "开始游戏" in cap.clicked_text_labels
+    assert "[class*='qrcodeBtn']" in cap.clicked_selectors
+
+    # 2. Tiny 1x1 transparent PNG data_url (hg-account-web-sdk le.gK) must be rejected in favor of clip capture
+    tiny_1x1_png = (
+        "data:image/png;base64,"
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+    cap.qr_data_url = tiny_1x1_png
+    clip_calls = 0
+    orig_clip = cap.capture_clip_png
+
+    def _counting_clip(*a, **kw):
+        nonlocal clip_calls
+        clip_calls += 1
+        return orig_clip(*a, **kw)
+
+    cap.capture_clip_png = _counting_clip  # type: ignore[method-assign]
+    st_img, img_bytes, media = svc.get_qrcode_image_bytes()
+    assert st_img == 200 and media == "image/png" and img_bytes.startswith(b"\x89PNG")
+    assert clip_calls == 1
+
+    # Valid large PNG data_url (>=200 bytes) is decoded directly without clip screenshot
+    real_png = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 300)
+    cap.qr_data_url = "data:image/png;base64," + base64.b64encode(real_png).decode("ascii")
+    st_img2, img_bytes2, _ = svc.get_qrcode_image_bytes()
+    assert st_img2 == 200 and img_bytes2 == real_png
+    assert clip_calls == 1
+
+    # 3. POST /api/cloudgame/login/qrcode/refresh regenerates QR and returns 200 + logged_in=False
+    code_ref, res_ref = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/qrcode/refresh",
+        body={"account_tag": "acc_qr", "timeout": 3.0},
+        auth_header=hdr,
+    )
+    assert code_ref == 200
+    assert res_ref["success"] is True
+    assert res_ref["data"]["available"] is True
+    assert res_ref["data"]["logged_in"] is False
+    assert "back" in cap.clicked_selectors
+
+    # 4. Captcha interact supports CloudGameUID ratio-based drag & multi-point clicks
+    cap.captcha_present = True
+    code_drag, drag_res = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/captcha/interact",
+        body={
+            "action": "drag",
+            "params": {"from_x_ratio": 0.1, "from_y_ratio": 0.5, "to_x_ratio": 0.6, "to_y_ratio": 0.5},
+            "wait_after": 0.0,
+        },
+        auth_header=hdr,
+    )
+    assert code_drag == 200 and drag_res["success"] is True
+    # box is x=200, y=100, w=400, h=200 -> (240, 200) -> (440, 200)
+    assert cap.drags[-1] == (240.0, 200.0, 440.0, 200.0)
+
+    code_clicks, clicks_res = svc.handle_json(
+        "POST",
+        "/api/cloudgame/login/captcha/interact",
+        body={
+            "action": "clicks",
+            "params": {"points": [{"x_ratio": 0.25, "y_ratio": 0.5}, {"x_ratio": 0.75, "y_ratio": 0.25}]},
+            "wait_after": 0.0,
+        },
+        auth_header=hdr,
+    )
+    assert code_clicks == 200 and clicks_res["success"] is True
+    assert (300.0, 200.0, "left") in cap.clicks
+    assert (500.0, 150.0, "left") in cap.clicks

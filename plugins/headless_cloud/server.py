@@ -93,6 +93,8 @@ def build_openapi_spec() -> dict[str, Any]:
             "/api/cloudgame/login/status": {"get": {"summary": "Cloud game login status"}},
             "/api/cloudgame/login/open": {"post": {"summary": "Open cloud game login modal"}},
             "/api/cloudgame/login/qrcode": {"get": {"summary": "Inspect QR code login availability"}},
+            "/api/cloudgame/login/qrcode/start": {"post": {"summary": "Start QR code login flow and prepare QR image"}},
+            "/api/cloudgame/login/qrcode/refresh": {"post": {"summary": "Refresh QR code login image"}},
             "/api/cloudgame/login/qrcode/image": {"get": {"summary": "Fetch current QR code image (PNG)"}},
             "/api/cloudgame/login/phone": {"post": {"summary": "Input phone number and accept terms"}},
             "/api/cloudgame/login/password": {"post": {"summary": "Input account password"}},
@@ -137,6 +139,28 @@ class HeadlessApiService:
         if not candidate and query_token:
             candidate = query_token.strip()
         return bool(candidate) and secrets.compare_digest(candidate, self.access_token)
+
+    def _ensure_login_browser_for_tag(self, account_tag: Any = None) -> None:
+        from plugins.headless_cloud.headless_browser import sanitize_account_tag
+
+        raw_tag = str(account_tag or "").strip()
+        cap = self.runtime.get_login_capture()
+        if cap is None or not cap.connected():
+            self.runtime.ensure_browser_started(
+                account_tag=raw_tag or None,
+                persist_tag=False,
+                purpose="login",
+            )
+            return
+        if raw_tag:
+            cur_tag = sanitize_account_tag(getattr(cap, "account_tag", "default"))
+            want_tag = sanitize_account_tag(raw_tag)
+            if cur_tag != want_tag:
+                self.runtime.ensure_browser_started(
+                    account_tag=raw_tag,
+                    persist_tag=False,
+                    purpose="login",
+                )
 
     def handle_json(
         self,
@@ -306,15 +330,39 @@ class HeadlessApiService:
                 res = self.runtime.get_login_cloud().login_status()
                 return 200, envelope(bool(res.get("ok", True)), res.get("message", "ok"), res)
             if m == "POST" and p == "/api/cloudgame/login/open":
+                if payload.get("account_tag"):
+                    self._ensure_login_browser_for_tag(payload.get("account_tag"))
                 res = self.runtime.get_login_cloud().login_open(
                     force=bool(payload.get("force", False)),
                     timeout=_parse_float(payload.get("timeout"), 8.0, name="timeout", minimum=0.5),
                     poll_interval=_parse_float(payload.get("poll_interval"), 0.4, name="poll_interval", minimum=0.1),
                 )
                 return (200 if res.get("ok") else 400), envelope(bool(res.get("ok")), res.get("message", ""), res)
+            if m == "POST" and p in ("/api/cloudgame/login/qrcode/start", "/api/cloudgame/qrcode/start"):
+                if payload.get("account_tag") or self.runtime.get_login_capture() is None:
+                    self._ensure_login_browser_for_tag(payload.get("account_tag"))
+                res = self.runtime.get_login_cloud().login_get_qrcode(
+                    refresh_if_expired=True,
+                    force_refresh=bool(payload.get("refresh", False)),
+                    timeout=_parse_float(payload.get("timeout"), 10.0, name="timeout", minimum=1.0),
+                )
+                return 200, envelope(bool(res.get("ok")), res.get("message", ""), res)
+            if m == "POST" and p in ("/api/cloudgame/login/qrcode/refresh", "/api/cloudgame/qrcode/refresh"):
+                if payload.get("account_tag") or self.runtime.get_login_capture() is None:
+                    self._ensure_login_browser_for_tag(payload.get("account_tag"))
+                res = self.runtime.get_login_cloud().login_get_qrcode(
+                    refresh_if_expired=True,
+                    force_refresh=True,
+                    timeout=_parse_float(payload.get("timeout"), 10.0, name="timeout", minimum=1.0),
+                )
+                return 200, envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "GET" and p in ("/api/cloudgame/login/qrcode", "/api/cloudgame/qrcode"):
                 refresh = q.get("refresh", "true").lower() in ("1", "true", "yes")
-                res = self.runtime.get_login_cloud().login_get_qrcode(refresh_if_expired=refresh)
+                force_refresh = q.get("force", "false").lower() in ("1", "true", "yes")
+                res = self.runtime.get_login_cloud().login_get_qrcode(
+                    refresh_if_expired=refresh,
+                    force_refresh=force_refresh,
+                )
                 return (200 if res.get("ok") else 404), envelope(bool(res.get("ok")), res.get("message", ""), res)
             if m == "POST" and p == "/api/cloudgame/login/phone":
                 res = self.runtime.get_login_cloud().login_input_phone(

@@ -26,15 +26,27 @@ from plugins.headless_cloud.headless_browser import sanitize_account_tag
 
 logger = logging.getLogger("headless_cloud.hypergryph")
 
-# Official strings extracted from endfield.hypergryph.com/cloud frontend bundle
+# Official strings extracted from endfield.hypergryph.com/cloud frontend bundle & hg-account-web-sdk.
+# IMPORTANT: "开始游戏" is rendered on the UNAUTHENTICATED landing page too, so it MUST NOT be in LOBBY_AUTH_TEXTS!
 LOBBY_AUTH_TEXTS = (
-    "开始游戏",
-    "准备开始游戏",
+    "通行证UID",
     "退出登录",
     "免费时长",
+    "付费时长",
     "协议点",
     "畅玩卡",
+    "未开通畅玩卡",
+    "正在使用畅玩卡",
+    "正在使用体验卡",
     "体验卡生效中",
+    "畅玩卡生效中",
+    "准备开始游戏",
+)
+
+LANDING_PAGE_MARKERS = (
+    "开始游戏",
+    "下载游戏",
+    "用户中心",
 )
 
 QUEUE_TEXT_MARKERS = (
@@ -52,16 +64,54 @@ QUEUE_TEXT_MARKERS = (
 
 LOGIN_PROMPT_MARKERS = (
     "您的通行证账号登录已失效",
+    "登录信息已失效",
+    "登录已失效",
     "请重新登录",
     "扫码登录",
+    "扫码登录更方便",
+    "扫描二维码",
+    "扫码成功",
+    "请在手机上确认登录",
+    "支持 App：",
+    "支持 App:",
     "手机号登录",
     "验证码登录",
     "密码登录",
     "获取验证码",
+    "发送验证码",
+    "请输入手机号",
+    "请输入验证码",
+    "请输入密码",
+    "快速登录",
+    "登录其他账号",
     "鹰角网络通行证",
     "登录鹰角",
     "注册/登录",
 )
+
+LOGIN_DIALOG_SELECTORS = [
+    "[class*='normalLogin']",
+    "[class*='scanLogin']",
+    "[class*='quickLogin']",
+    "[class*='qrcodeImage']",
+]
+
+QR_SWITCH_BUTTON_SELECTORS = [
+    "[class*='qrcodeBtn']",
+    "[class*='scanLoginButton']",
+]
+
+QR_REFRESH_SELECTORS = [
+    "[class*='scanLogin'] [class*='statusWrapper'][class*='visible']",
+    "[class*='scanLogin'] [class*='refreshBtn']",
+    "[class*='statusWrapper'][class*='visible']",
+]
+
+QR_BACK_BUTTON_SELECTORS = [
+    "[class*='normalLogin'] [class*='back']",
+    "[class*='layer'] [class*='backBtn']",
+    "[class*='layer'] [class*='back__']",
+]
 
 CONNECTION_ERROR_MARKERS = (
     "连接服务器超时",
@@ -106,6 +156,8 @@ PASSWORD_INPUT_SELECTORS = [
 ]
 
 AGREE_CHECKBOX_SELECTORS = [
+    "[class*='checkboxMultiline']",
+    "div[class*='checkbox__']",
     "input[type='checkbox']",
     "[role='checkbox']",
     "[class*='checkbox']",
@@ -346,6 +398,21 @@ class HypergryphCloudManager:
             "combined_text": combined_text,
         }
 
+    def _has_login_dialog_visible(self) -> bool:
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return False
+        try:
+            res = cap.has_visible_selector_in_frames(
+                LOGIN_DIALOG_SELECTORS + PHONE_INPUT_SELECTORS + PASSWORD_INPUT_SELECTORS,
+                timeout_ms=300,
+            )
+            if isinstance(res, dict) and res.get("found"):
+                return True
+        except Exception:
+            pass
+        return False
+
     def inspect_state(self) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -390,12 +457,32 @@ class HypergryphCloudManager:
                 self.last_checked_at = time.time()
             return self.get_status()
 
-        # 4. Login prompt / expired session
+        # 4. Login prompt / visible login modal / unauthenticated landing page
         login_prompt_hit = any(m in text for m in LOGIN_PROMPT_MARKERS)
-        lobby_hit = any(m in text for m in LOBBY_AUTH_TEXTS)
-        session_expired = "登录已失效" in text or "请重新登录" in text
+        lobby_auth_hit = any(m in text for m in LOBBY_AUTH_TEXTS)
+        landing_page_hit = any(m in text for m in LANDING_PAGE_MARKERS)
+        session_expired = "登录已失效" in text or "登录信息已失效" in text or "请重新登录" in text
+        has_token = bool(auth.get("has_token"))
+        has_sdk_token = bool(auth.get("has_sdk_token"))
+        login_dialog_visible = self._has_login_dialog_visible() or (self._find_qrcode_element() is not None)
 
-        if session_expired or (login_prompt_hit and not ("退出登录" in text or "开始游戏" in text)):
+        # On endfield.hypergryph.com/cloud, the unauthenticated landing page renders "下载游戏" + "开始游戏"
+        # (and "用户中心") without any authenticated lobby info ("通行证UID"/"免费时长"/"付费时长"/"畅玩卡"/"退出登录").
+        unauth_landing_hit = (
+            (
+                ("下载游戏" in text and "开始游戏" in text)
+                or (landing_page_hit and not has_token)
+            )
+            and not lobby_auth_hit
+            and not has_sdk_token
+        )
+
+        if (
+            session_expired
+            or login_dialog_visible
+            or unauth_landing_hit
+            or (login_prompt_hit and "退出登录" not in text)
+        ):
             with self._lock:
                 self.state = "need_login"
                 self.url = url
@@ -405,7 +492,7 @@ class HypergryphCloudManager:
             return self.get_status()
 
         # 5. Logged-in lobby
-        if lobby_hit or bool(auth.get("has_token")):
+        if lobby_auth_hit or has_token:
             with self._lock:
                 self.state = "logged_in_lobby"
                 self.url = url
@@ -614,36 +701,103 @@ class HypergryphCloudManager:
             return None
         script = """() => {
             const isVisible = (el) => {
+                if (!el) return false;
                 const st = window.getComputedStyle(el);
                 if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
                 const r = el.getBoundingClientRect();
                 return r.width >= 90 && r.height >= 90 && r.width <= 480 && r.height <= 480;
             };
             const isSquare = (r) => Math.abs(r.width - r.height) <= Math.max(24, r.width * 0.25);
+            const hasRealContent = (el) => {
+                if (el.tagName === 'IMG') {
+                    // Reject 1x1 transparent placeholder (hg-account-web-sdk renders a 1x1 PNG before QR loads)
+                    return Boolean(el.complete && Number(el.naturalWidth || 0) >= 64 && Number(el.naturalHeight || 0) >= 64);
+                }
+                if (el.tagName === 'CANVAS') {
+                    return Number(el.width || 0) >= 64 && Number(el.height || 0) >= 64;
+                }
+                return false;
+            };
+            const extractDataUrl = (el) => {
+                try {
+                    if (el.tagName === 'CANVAS') return el.toDataURL('image/png');
+                    if (String(el.src || '').startsWith('data:image/')) return el.src;
+                } catch (e) {}
+                return '';
+            };
+            const readOverlayFlags = (el) => {
+                let expired = false;
+                let scanned = false;
+                try {
+                    const container = el.closest("[class*='scanLogin'], [class*='mainWrapper']") || el.parentElement;
+                    const overlay = container ? container.querySelector("[class*='statusWrapper'][class*='visible']") : null;
+                    if (overlay) {
+                        const txt = String(overlay.textContent || '');
+                        if (txt.includes('已过期')) expired = true;
+                        if (txt.includes('扫码成功') || txt.includes('确认登录')) scanned = true;
+                    }
+                } catch (e) {}
+                return { expired, scanned };
+            };
+            const isExcluded = (el) => {
+                const alt = String(el.alt || '');
+                if (alt.includes('分享') || alt.includes('支付')) return true;
+                let cur = el;
+                for (let depth = 0; cur && depth < 5; depth++, cur = cur.parentElement) {
+                    const cls = String(cur.className || '').toLowerCase();
+                    if (
+                        cls.includes('qrcodebtn') ||
+                        cls.includes('supportedapps') ||
+                        cls.includes('share') ||
+                        cls.includes('pay_') ||
+                        cls.includes('payment')
+                    ) {
+                        return true;
+                    }
+                }
+                return false;
+            };
 
-            // 1. Prefer canvas/img inside QR-named containers
+            // 1. Exact Hypergryph Account Web SDK QR element (scanLogin -> img.qrcodeImage / canvas)
+            const sdkEls = Array.from(document.querySelectorAll("img[class*='qrcodeImage'], [class*='scanLogin'] img[class*='qrcode'], [class*='scanLogin'] canvas"));
+            for (const el of sdkEls) {
+                if (!isVisible(el) || isExcluded(el) || !hasRealContent(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (!isSquare(r)) continue;
+                const flags = readOverlayFlags(el);
+                return {
+                    tag: el.tagName,
+                    x: r.left, y: r.top, width: r.width, height: r.height,
+                    data_url: extractDataUrl(el),
+                    expired: flags.expired,
+                    scanned: flags.scanned,
+                };
+            }
+
+            // 2. Fallback: visible square canvas/img inside explicit QR-named containers (excluding corner toggle & share/pay QR)
             const qrHints = ['qr', 'qrcode', 'scan', 'code'];
             const candidates = Array.from(document.querySelectorAll('canvas, img'));
             for (const el of candidates) {
-                if (!isVisible(el)) continue;
+                if (!isVisible(el) || isExcluded(el) || !hasRealContent(el)) continue;
                 const r = el.getBoundingClientRect();
                 if (!isSquare(r)) continue;
+                const parent = el.parentElement;
+                const grand = parent ? parent.parentElement : null;
                 const meta = (
                     String(el.id || '') + ' ' +
                     String(el.className || '') + ' ' +
                     String(el.alt || '') + ' ' +
-                    String(el.parentElement ? el.parentElement.className : '')
+                    String(parent ? parent.className : '') + ' ' +
+                    String(grand ? grand.className : '')
                 ).toLowerCase();
-                if (qrHints.some((h) => meta.includes(h)) || String(el.src || '').startsWith('data:image/')) {
-                    let dataUrl = '';
-                    try {
-                        if (el.tagName === 'CANVAS') dataUrl = el.toDataURL('image/png');
-                        else if (String(el.src || '').startsWith('data:image/')) dataUrl = el.src;
-                    } catch (e) {}
+                if (qrHints.some((h) => meta.includes(h))) {
+                    const flags = readOverlayFlags(el);
                     return {
                         tag: el.tagName,
                         x: r.left, y: r.top, width: r.width, height: r.height,
-                        data_url: dataUrl
+                        data_url: extractDataUrl(el),
+                        expired: flags.expired,
+                        scanned: flags.scanned,
                     };
                 }
             }
@@ -662,42 +816,192 @@ class HypergryphCloudManager:
                     "width": float(res["width"]),
                     "height": float(res["height"]),
                     "data_url": str(res.get("data_url") or ""),
+                    "expired": bool(res.get("expired", False)),
+                    "scanned": bool(res.get("scanned", False)),
                 }
         return None
 
-    def login_get_qrcode(self, *, refresh_if_expired: bool = True) -> dict[str, Any]:
+    def _click_qr_switch_button(self) -> bool:
+        """Click the QR-login switcher inside Hypergryph's login modal.
+
+        On desktop viewports (1920x1080), hg-account-web-sdk hides ``.scanLoginButton`` (display:none)
+        and only exposes the bottom-left corner icon ``.qrcodeBtn`` whose tooltip has ``opacity: 0``.
+        """
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "available": False, "message": "无头浏览器尚未启动"}
+            return False
+        try:
+            res = cap.find_frame_and_click(QR_SWITCH_BUTTON_SELECTORS, timeout_ms=1000)
+            if isinstance(res, dict) and res.get("clicked"):
+                return True
+        except Exception:
+            pass
+        clicked = self._click_text_button(["扫码登录", "二维码登录"])
+        return bool(clicked.get("clicked"))
 
-        snap = self._collect_page_snapshot()
-        text = snap.get("combined_text", "")
-        if "二维码已过期" in text and refresh_if_expired:
-            self._click_text_button(["刷新", "重新获取", "点击刷新"])
-            time.sleep(0.8)
+    def _click_qr_refresh_button(self) -> bool:
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return False
+        try:
+            res = cap.find_frame_and_click(QR_REFRESH_SELECTORS, timeout_ms=1000)
+            if isinstance(res, dict) and res.get("clicked"):
+                return True
+        except Exception:
+            pass
+        clicked = self._click_text_button(["点击刷新", "刷新", "重新获取"])
+        return bool(clicked.get("clicked"))
 
-        qr = self._find_qrcode_element()
-        if qr is None:
-            # Try switching to QR login tab / opening login modal
-            self._click_text_button(["扫码登录", "二维码登录", "登录", "立即登录", "开始游戏"])
-            time.sleep(0.8)
-            qr = self._find_qrcode_element()
+    def _is_scan_login_view_visible(self) -> bool:
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return False
+        try:
+            res = cap.has_visible_selector_in_frames(["[class*='scanLogin']"], timeout_ms=300)
+            return bool(isinstance(res, dict) and res.get("found"))
+        except Exception:
+            return False
 
-        if qr is None:
+    def login_get_qrcode(
+        self,
+        *,
+        refresh_if_expired: bool = True,
+        force_refresh: bool = False,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        cap = self._capture()
+        if cap is None or not cap.connected():
             return {
                 "ok": False,
                 "available": False,
-                "message": "当前页面未检测到登录二维码（可能已登录或需要先打开登录弹窗）",
-                "state": self.inspect_state().get("state"),
+                "logged_in": False,
+                "qrcode_available": False,
+                "state": "stopped",
+                "stage": "stopped",
+                "message": "无头浏览器尚未启动",
             }
 
-        self._last_login_stage = "qrcode_ready"
+        cur_state = self.inspect_state()
+        if cur_state.get("logged_in"):
+            self._last_login_stage = "logged_in"
+            return {
+                "ok": False,
+                "available": False,
+                "logged_in": True,
+                "qrcode_available": False,
+                "state": cur_state.get("state"),
+                "stage": "logged_in",
+                "message": "当前已处于登录状态，无需扫码",
+            }
+
+        snap = self._collect_page_snapshot()
+        text = snap.get("combined_text", "")
+        qr = self._find_qrcode_element()
+        expired_or_err = (
+            "二维码已过期" in text
+            or "网络不给力" in text
+            or bool(qr and qr.get("expired"))
+        )
+
+        if expired_or_err and (refresh_if_expired or force_refresh):
+            self._click_qr_refresh_button()
+            time.sleep(0.4)
+            qr = None
+        elif force_refresh and qr is not None:
+            # Force-regenerate QR inside hg-account-web-sdk by toggling back -> QR tab when possible
+            if self._is_scan_login_view_visible():
+                try:
+                    back = cap.find_frame_and_click(QR_BACK_BUTTON_SELECTORS, timeout_ms=800)
+                except Exception:
+                    back = {}
+                if isinstance(back, dict) and back.get("clicked"):
+                    time.sleep(0.3)
+                    self._click_qr_switch_button()
+                    time.sleep(0.4)
+                    qr = None
+
+        deadline = time.monotonic() + max(2.0, float(timeout))
+        if qr is None:
+            # Step 1: Ensure login modal is open on the page
+            if not self._has_login_dialog_visible() and not self._is_scan_login_view_visible():
+                self._click_text_button(["开始游戏", "用户中心", "登录", "立即登录", "注册/登录"])
+                modal_deadline = min(deadline, time.monotonic() + 4.0)
+                while time.monotonic() < modal_deadline:
+                    qr = self._find_qrcode_element()
+                    if qr is not None or self._has_login_dialog_visible() or self._is_scan_login_view_visible():
+                        break
+                    time.sleep(0.25)
+
+            # Step 2: If Hypergryph quick-login prompt is shown, switch to normal login
+            if qr is None:
+                snap = self._collect_page_snapshot()
+                text = snap.get("combined_text", "")
+                if "登录其他账号" in text:
+                    self._click_text_button(["登录其他账号"])
+                    time.sleep(0.4)
+
+            # Step 3: Switch from default phone-SMS tab to QR-code login tab
+            if qr is None and not self._is_scan_login_view_visible():
+                self._click_qr_switch_button()
+                time.sleep(0.3)
+
+            # Step 4: Poll until Hypergryph SDK finishes genLoginScanUrl + QR canvas rendering
+            refreshed_once = False
+            while qr is None and time.monotonic() < deadline:
+                qr = self._find_qrcode_element()
+                if qr is not None:
+                    break
+                snap = self._collect_page_snapshot()
+                text = snap.get("combined_text", "")
+                if ("二维码已过期" in text or "网络不给力" in text) and not refreshed_once:
+                    self._click_qr_refresh_button()
+                    refreshed_once = True
+                elif not self._is_scan_login_view_visible() and self._has_login_dialog_visible():
+                    self._click_qr_switch_button()
+                else:
+                    st_now = self.inspect_state()
+                    if st_now.get("logged_in"):
+                        self._last_login_stage = "logged_in"
+                        return {
+                            "ok": True,
+                            "available": False,
+                            "logged_in": True,
+                            "qrcode_available": False,
+                            "state": st_now.get("state"),
+                            "stage": "logged_in",
+                            "message": "已登录",
+                        }
+                time.sleep(0.3)
+
+        if qr is None:
+            st_end = self.inspect_state()
+            logged_in_end = bool(st_end.get("logged_in"))
+            return {
+                "ok": False,
+                "available": False,
+                "logged_in": logged_in_end,
+                "qrcode_available": False,
+                "state": st_end.get("state"),
+                "stage": "logged_in" if logged_in_end else self._last_login_stage,
+                "message": "当前页面未检测到登录二维码（请点击「刷新二维码」或「重新拉起登录弹窗」重试）",
+            }
+
+        snap_end = self._collect_page_snapshot()
+        text_end = snap_end.get("combined_text", "")
+        expired = bool(qr.get("expired") or ("二维码已过期" in text_end))
+        scanned = bool(qr.get("scanned") or ("扫码成功" in text_end))
+        self._last_login_stage = "qrcode_scanned" if scanned else ("qrcode_expired" if expired else "qrcode_ready")
         return {
             "ok": True,
             "available": True,
-            "message": "已获取登录二维码",
+            "logged_in": False,
+            "qrcode_available": True,
+            "state": "need_login",
+            "stage": self._last_login_stage,
+            "message": "扫码成功，请在手机上确认登录" if scanned else ("二维码已过期，请点击刷新" if expired else "请使用鹰角/森空岛 App 扫描二维码登录"),
             "box": {"x": qr["x"], "y": qr["y"], "width": qr["width"], "height": qr["height"]},
-            "expired": "二维码已过期" in text,
+            "expired": expired,
+            "scanned": scanned,
             "data_url_present": bool(qr.get("data_url")),
         }
 
@@ -707,15 +1011,20 @@ class HypergryphCloudManager:
             return None
         qr = self._find_qrcode_element()
         if qr is None:
-            self._click_text_button(["扫码登录", "二维码登录"])
-            time.sleep(0.6)
-            qr = self._find_qrcode_element()
+            self._click_qr_switch_button()
+            deadline = time.monotonic() + 3.0
+            while qr is None and time.monotonic() < deadline:
+                time.sleep(0.3)
+                qr = self._find_qrcode_element()
         if qr is None:
             return None
         data_url = str(qr.get("data_url") or "")
         if data_url.startswith("data:image/") and "," in data_url:
             try:
-                return base64.b64decode(data_url.split(",", 1)[1])
+                raw = base64.b64decode(data_url.split(",", 1)[1])
+                # Reject tiny 1x1 transparent PNG placeholders (~68 bytes)
+                if len(raw) >= 200 and raw.startswith((b"\x89PNG", b"\xff\xd8\xff", b"RIFF")):
+                    return raw
             except Exception:
                 pass
         return cap.capture_clip_png(qr["x"] - 8, qr["y"] - 8, qr["width"] + 16, qr["height"] + 16)
@@ -728,14 +1037,20 @@ class HypergryphCloudManager:
         connected = bool(cap is not None and cap.connected())
         captcha_box = self._find_visible_box(CAPTCHA_SELECTORS) if connected else None
         qr_box = self._find_qrcode_element() if connected else None
+        dialog_vis = self._has_login_dialog_visible() if connected else False
         phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS) if connected else {"found": False}
         auth = cap.get_auth_signals() if connected else {}
 
         logged_in = st.get("state") in ("logged_in_lobby", "in_queue", "in_game")
+        qr_stage = (
+            "qrcode_scanned"
+            if (qr_box and qr_box.get("scanned"))
+            else ("qrcode_expired" if (qr_box and qr_box.get("expired")) else "qrcode_ready")
+        )
         stage = "logged_in" if logged_in else (
             "captcha" if captcha_box else (
-                "qrcode_ready" if qr_box else (
-                    "login_dialog" if phone_vis.get("found") else self._last_login_stage
+                qr_stage if qr_box else (
+                    "login_dialog" if (dialog_vis or phone_vis.get("found")) else self._last_login_stage
                 )
             )
         )
@@ -745,29 +1060,52 @@ class HypergryphCloudManager:
             "has_token": bool(auth.get("has_token")),
             "state": st.get("state"),
             "stage": stage,
-            "login_dialog_visible": bool(phone_vis.get("found") or qr_box),
+            "login_dialog_visible": bool(dialog_vis or phone_vis.get("found") or qr_box),
             "qrcode_available": bool(qr_box),
             "captcha_required": bool(captcha_box),
             "captcha": {"active": bool(captcha_box), "box": captcha_box, "hint": "请完成人机滑块/点选验证" if captcha_box else ""},
             "sms_countdown": 0,
             "error_message": self._last_login_error,
-            "message": "已登录" if logged_in else (st.get("detail") or "未登录"),
+            "message": (
+                "已登录"
+                if logged_in
+                else (
+                    "扫码成功，请在手机上确认登录"
+                    if stage == "qrcode_scanned"
+                    else (st.get("detail") or "未登录")
+                )
+            ),
         }
 
     def login_open(self, *, force: bool = False, timeout: float = 8.0, poll_interval: float = 0.4) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
-            return {"ok": False, "message": "无头浏览器尚未启动"}
+            return {"ok": False, "logged_in": False, "message": "无头浏览器尚未启动"}
 
         st = self.login_status()
         if st.get("logged_in") and not force:
             return {**st, "ok": True, "message": "当前已处于登录状态"}
 
+        if st.get("logged_in") and force:
+            # Attempt graceful logout via 用户中心 -> 退出登录 -> 确认 before reopening login modal
+            self._click_text_button(["用户中心"])
+            time.sleep(0.4)
+            if self._click_text_button(["退出登录"]).get("clicked"):
+                time.sleep(0.4)
+                self._click_text_button(["确认", "确定"])
+                time.sleep(0.8)
+
         deadline = time.monotonic() + max(1.0, float(timeout))
-        self._click_text_button(["登录", "立即登录", "注册/登录", "手机号登录", "开始游戏"])
+        if not self._has_login_dialog_visible():
+            self._click_text_button(["开始游戏", "用户中心", "登录", "立即登录", "注册/登录", "手机号登录"])
         while time.monotonic() < deadline:
+            if force:
+                snap = self._collect_page_snapshot()
+                if "登录其他账号" in snap.get("combined_text", ""):
+                    self._click_text_button(["登录其他账号"])
+                    time.sleep(0.4)
             cur = self.login_status()
-            if cur.get("logged_in") or cur.get("login_dialog_visible") or cur.get("qrcode_available"):
+            if (cur.get("logged_in") and not force) or cur.get("login_dialog_visible") or cur.get("qrcode_available"):
                 self._last_login_stage = cur.get("stage", "login_dialog")
                 return {**cur, "ok": True, "message": "登录界面已就绪"}
             time.sleep(max(0.15, float(poll_interval)))
@@ -855,15 +1193,52 @@ class HypergryphCloudManager:
         oy = float(box["y"]) if (box and p.get("relative_to_box")) else 0.0
 
         if act == "refresh":
-            self._click_text_button(["刷新", "换一张"])
+            refreshed = cap.find_frame_and_click([".geetest_refresh_1", ".geetest_refresh", "[class*='refresh']"], timeout_ms=800)
+            if not (isinstance(refreshed, dict) and refreshed.get("clicked")):
+                self._click_text_button(["刷新", "换一张"])
         elif act == "click":
-            cap.remote_click(float(p["x"]) + ox, float(p["y"]) + oy)
+            if box and "x_ratio" in p and "y_ratio" in p:
+                cx = float(box["x"]) + float(p["x_ratio"]) * float(box["width"])
+                cy = float(box["y"]) + float(p["y_ratio"]) * float(box["height"])
+            else:
+                cx = float(p["x"]) + ox
+                cy = float(p["y"]) + oy
+            cap.remote_click(cx, cy)
+        elif act == "clicks":
+            pts = p.get("points") if isinstance(p.get("points"), list) else []
+            if not pts:
+                return {"ok": False, "message": "缺少点选坐标"}
+            for pt in pts:
+                if not isinstance(pt, dict):
+                    continue
+                if box and "x_ratio" in pt and "y_ratio" in pt:
+                    cx = float(box["x"]) + float(pt["x_ratio"]) * float(box["width"])
+                    cy = float(box["y"]) + float(pt["y_ratio"]) * float(box["height"])
+                elif "x" in pt and "y" in pt:
+                    cx = float(pt["x"]) + ox
+                    cy = float(pt["y"]) + oy
+                else:
+                    continue
+                cap.remote_click(cx, cy)
+                time.sleep(0.18)
+            # Click GeeTest confirm button if present after point selection
+            cap.find_frame_and_click([".geetest_commit", ".geetest_commit_tip"], timeout_ms=500)
         elif act == "drag":
+            if box and "from_x_ratio" in p and "to_x_ratio" in p:
+                x1 = float(box["x"]) + float(p["from_x_ratio"]) * float(box["width"])
+                y1 = float(box["y"]) + float(p.get("from_y_ratio", 0.5)) * float(box["height"])
+                x2 = float(box["x"]) + float(p["to_x_ratio"]) * float(box["width"])
+                y2 = float(box["y"]) + float(p.get("to_y_ratio", p.get("from_y_ratio", 0.5))) * float(box["height"])
+            else:
+                x1 = float(p["x1"]) + ox
+                y1 = float(p["y1"]) + oy
+                x2 = float(p["x2"]) + ox
+                y2 = float(p["y2"]) + oy
             cap.remote_drag(
-                float(p["x1"]) + ox,
-                float(p["y1"]) + oy,
-                float(p["x2"]) + ox,
-                float(p["y2"]) + oy,
+                x1,
+                y1,
+                x2,
+                y2,
                 duration_ms=int(p.get("duration_ms", 420)),
                 steps=int(p.get("steps", 20)),
             )
