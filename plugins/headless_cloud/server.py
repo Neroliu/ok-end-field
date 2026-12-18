@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 import json
 import logging
 import os
@@ -489,6 +491,33 @@ class HeadlessApiService:
         return 404, json.dumps(envelope(False, "No active QR code")).encode("utf-8"), "application/json"
 
 
+def _is_fast_api_route(method: str, path: str, query: dict[str, str]) -> bool:
+    m = method.upper()
+    p = path.rstrip("/") or "/"
+    if p in (
+        "/api/health",
+        "/openapi.json",
+        "/api/auth",
+        "/api/task/status",
+        "/api/task/run",
+        "/api/task/single",
+        "/api/task/stop",
+        "/api/tasks",
+        "/api/global-configs",
+        "/api/configs",
+        "/api/settings",
+        "/api/backend/logs",
+        "/api/app/system-info",
+        "/api/operator/list",
+    ):
+        return True
+    if p.startswith(("/api/tasks/", "/api/global-configs/", "/api/configs/", "/api/operator/help/")):
+        return True
+    if m == "GET" and p == "/api/cloudgame/status":
+        return query.get("inspect", "true").lower() not in ("1", "true", "yes")
+    return False
+
+
 def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = None):
     from starlette.applications import Starlette
     from starlette.requests import Request
@@ -496,6 +525,20 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
     from starlette.routing import Route
 
     service = HeadlessApiService(runtime, access_token=access_token)
+    fast_executor = ThreadPoolExecutor(max_workers=12, thread_name_prefix="okef-api-fast")
+    io_executor = ThreadPoolExecutor(max_workers=16, thread_name_prefix="okef-api-io")
+
+    async def _run_in_pool(pool: ThreadPoolExecutor, fn, *args, **kwargs):
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(pool, lambda: fn(*args, **kwargs))
+
+    @asynccontextmanager
+    async def _lifespan(_app):
+        try:
+            yield
+        finally:
+            fast_executor.shutdown(wait=False, cancel_futures=True)
+            io_executor.shutdown(wait=False, cancel_futures=True)
 
     async def index_page(_request: Request) -> Response:
         if STATIC_INDEX_PATH.is_file():
@@ -517,8 +560,13 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             width = _parse_int(width_raw, 0, name="width", minimum=1, maximum=3840) if width_raw else None
         except ValueError as err:
             return JSONResponse(envelope(False, str(err)), status_code=400)
-        status, data, media = await asyncio.to_thread(
-            service.get_screenshot_bytes, fmt=fmt, quality=quality, width=width, purpose=purpose
+        status, data, media = await _run_in_pool(
+            io_executor,
+            service.get_screenshot_bytes,
+            fmt=fmt,
+            quality=quality,
+            width=width,
+            purpose=purpose,
         )
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
@@ -529,7 +577,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
-        status, data, media = await asyncio.to_thread(service.get_captcha_image_bytes)
+        status, data, media = await _run_in_pool(io_executor, service.get_captcha_image_bytes)
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
     async def qrcode_image_endpoint(request: Request) -> Response:
@@ -539,7 +587,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
             query_token=request.query_params.get("token", ""),
         ):
             return JSONResponse(envelope(False, "Unauthorized"), status_code=401)
-        status, data, media = await asyncio.to_thread(service.get_qrcode_image_bytes)
+        status, data, media = await _run_in_pool(io_executor, service.get_qrcode_image_bytes)
         return Response(content=data, status_code=status, media_type=media, headers={"Cache-Control": "no-store"})
 
     async def logs_stream_endpoint(request: Request) -> Response:
@@ -589,22 +637,42 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
         )
 
     async def api_catchall(request: Request) -> Response:
+        method = request.method.upper()
+        path = request.url.path.rstrip("/") or "/"
+        query = dict(request.query_params)
+        auth_header = request.headers.get("authorization", "")
+        x_access_token = request.headers.get("x-access-token", "")
+
+        # Fast-path non-blocking status/health endpoints directly on event loop so slow browser I/O can never starve them
+        if method == "GET" and path == "/api/health":
+            return JSONResponse(envelope(True, "healthy", {"status": "ok", "version": PLUGIN_VERSION}), status_code=200)
+        if method == "GET" and path == "/api/task/status" and not runtime._is_worker_proc_alive():
+            if not service.is_authorized(
+                auth_header=auth_header,
+                x_access_token=x_access_token,
+                query_token=query.get("token", ""),
+            ):
+                return JSONResponse(envelope(False, "Unauthorized: invalid or missing access token"), status_code=401)
+            return JSONResponse(envelope(True, "ok", runtime.get_task_status()), status_code=200)
+
         body: dict[str, Any] = {}
-        if request.method in ("POST", "PUT", "PATCH"):
+        if method in ("POST", "PUT", "PATCH"):
             raw = await request.body()
             if raw:
                 try:
                     body = json.loads(raw.decode("utf-8"))
                 except json.JSONDecodeError:
                     return JSONResponse(envelope(False, "Invalid JSON body"), status_code=400)
-        status, resp_data = await asyncio.to_thread(
+        pool = fast_executor if _is_fast_api_route(method, path, query) else io_executor
+        status, resp_data = await _run_in_pool(
+            pool,
             service.handle_json,
-            request.method,
+            method,
             request.url.path,
             body=body,
-            query=dict(request.query_params),
-            auth_header=request.headers.get("authorization", ""),
-            x_access_token=request.headers.get("x-access-token", ""),
+            query=query,
+            auth_header=auth_header,
+            x_access_token=x_access_token,
         )
         return JSONResponse(resp_data, status_code=status)
 
@@ -618,7 +686,7 @@ def create_starlette_app(runtime: HeadlessRuntime, access_token: str | None = No
         Route("/api/backend/logs/stream", logs_stream_endpoint, methods=["GET"]),
         Route("/api/{rest:path}", api_catchall, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]),
     ]
-    return Starlette(routes=routes)
+    return Starlette(routes=routes, lifespan=_lifespan)
 
 
 def run_server(runtime: HeadlessRuntime, host: str = "0.0.0.0", port: int = 5076) -> None:

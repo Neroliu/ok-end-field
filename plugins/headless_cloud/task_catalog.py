@@ -13,6 +13,7 @@ import gettext
 import importlib
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +96,67 @@ def _safe_literal(node: ast.AST) -> Any:
         return ast.literal_eval(node)
     except Exception:
         return None
+
+
+def _is_lock_like(value: Any) -> bool:
+    return hasattr(value, "acquire") and hasattr(value, "release") and not isinstance(value, type)
+
+
+def _json_safe(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if callable(value) or _is_lock_like(value):
+        return None
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, Mapping):
+        return {str(k): _json_safe(v) for k, v in value.items() if not callable(v) and not _is_lock_like(v)}
+    return str(value)
+
+
+def _safe_clone_meta(value: Any, _seen: set[int] | None = None) -> Any:
+    """Deep-clone task/global config metadata without crashing on bound methods, locks, or ok.Config objects."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if callable(value) or _is_lock_like(value):
+        return None
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
+        return None
+    if isinstance(value, Mapping):
+        _seen.add(obj_id)
+        try:
+            return {k: _safe_clone_meta(v, _seen) for k, v in value.items()}
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, list):
+        _seen.add(obj_id)
+        try:
+            return [_safe_clone_meta(v, _seen) for v in value]
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, tuple):
+        _seen.add(obj_id)
+        try:
+            return tuple(_safe_clone_meta(v, _seen) for v in value)
+        finally:
+            _seen.discard(obj_id)
+    if isinstance(value, set):
+        _seen.add(obj_id)
+        try:
+            cloned = [_safe_clone_meta(v, _seen) for v in value]
+            try:
+                return set(cloned)
+            except TypeError:
+                return cloned
+        finally:
+            _seen.discard(obj_id)
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return str(value)
 
 
 def _parse_task_specs_from_config(repo_root: Path) -> dict[str, list[tuple[str, str]]]:
@@ -364,8 +426,8 @@ class TaskCatalog:
                 "description": self._tr(str(cfg_desc.get(key, "") or "")) if isinstance(cfg_desc, dict) else "",
                 "type": ftype,
                 "kind": ui_kind,
-                "value": val,
-                "default": default_val,
+                "value": _json_safe(val),
+                "default": _json_safe(default_val),
                 "options": options,
             }
             if isinstance(raw_type, dict):
@@ -374,7 +436,7 @@ class TaskCatalog:
                 if "max" in raw_type or "maximum" in raw_type:
                     field_entry["maximum"] = raw_type.get("maximum", raw_type.get("max"))
                 if isinstance(raw_type.get("sub_configs"), dict):
-                    field_entry["sub_configs"] = raw_type["sub_configs"]
+                    field_entry["sub_configs"] = _json_safe(raw_type["sub_configs"])
             fields.append(field_entry)
         return fields
 
@@ -383,24 +445,29 @@ class TaskCatalog:
         cls_name = entry["class_name"]
         live = self._live_task_map(ok_inst).get(cls_name)
         if live is not None:
-            default_cfg = copy.deepcopy(dict(getattr(live, "default_config", {}) or {}))
-            cfg_desc = dict(getattr(live, "config_description", {}) or {})
-            cfg_type = dict(getattr(live, "config_type", {}) or {})
-            live_cfg = dict(getattr(live, "config", {}) or {})
+            default_cfg = _safe_clone_meta(getattr(live, "default_config", {}) or {})
+            cfg_desc = _safe_clone_meta(getattr(live, "config_description", {}) or {})
+            cfg_type = _safe_clone_meta(getattr(live, "config_type", {}) or {})
+            live_cfg = _safe_clone_meta(getattr(live, "config", {}) or {})
         else:
             ast_meta = _introspect_task_ast(self.repo_root, entry["module"], cls_name)
-            default_cfg = dict(ast_meta["default_config"])
-            cfg_desc = dict(ast_meta["config_description"])
-            cfg_type = dict(ast_meta["config_type"])
+            default_cfg = _safe_clone_meta(ast_meta["default_config"])
+            cfg_desc = _safe_clone_meta(ast_meta["config_description"])
+            cfg_type = _safe_clone_meta(ast_meta["config_type"])
             live_cfg = {}
 
         disk_cfg = self._read_json(self._task_config_file(cls_name))
-        merged = {**default_cfg, **live_cfg, **disk_cfg}
-        fields = self._build_fields(default_cfg, merged, cfg_desc, cfg_type)
+        merged = {**(default_cfg if isinstance(default_cfg, dict) else {}), **(live_cfg if isinstance(live_cfg, dict) else {}), **disk_cfg}
+        fields = self._build_fields(
+            default_cfg if isinstance(default_cfg, dict) else {},
+            merged,
+            cfg_desc if isinstance(cfg_desc, dict) else {},
+            cfg_type if isinstance(cfg_type, dict) else {},
+        )
         config_zh = {f["label"]: f["value"] for f in fields}
         return {
             **entry,
-            "config": merged,
+            "config": _json_safe(merged),
             "config_zh": config_zh,
             "fields": fields,
         }
@@ -448,9 +515,9 @@ class TaskCatalog:
                         {
                             "name": str(opt.name),
                             "description": str(getattr(opt, "description", "") or ""),
-                            "default_config": dict(getattr(opt, "default_config", {}) or {}),
-                            "config_description": dict(getattr(opt, "config_description", {}) or {}),
-                            "config_type": dict(getattr(opt, "config_type", {}) or {}),
+                            "default_config": _safe_clone_meta(getattr(opt, "default_config", {}) or {}),
+                            "config_description": _safe_clone_meta(getattr(opt, "config_description", {}) or {}),
+                            "config_type": _safe_clone_meta(getattr(opt, "config_type", {}) or {}),
                         }
                     )
         except Exception as e:

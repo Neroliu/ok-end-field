@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -352,12 +353,43 @@ class PluginSettingsStore:
         self.path.write_text(json.dumps(to_write, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _safe_deepcopy(value: Any, _memo: dict[int, Any] | None = None) -> Any:
+    """Deep-copy nested config dicts/lists while safely preserving unpicklable leaves (locks/callables)."""
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return value
+    if _memo is None:
+        _memo = {}
+    obj_id = id(value)
+    if obj_id in _memo:
+        return _memo[obj_id]
+    if isinstance(value, Mapping):
+        out: dict[Any, Any] = {}
+        _memo[obj_id] = out
+        for k, v in value.items():
+            out[k] = _safe_deepcopy(v, _memo)
+        return out
+    if isinstance(value, list):
+        out_list: list[Any] = []
+        _memo[obj_id] = out_list
+        for item in value:
+            out_list.append(_safe_deepcopy(item, _memo))
+        return out_list
+    if isinstance(value, tuple):
+        return tuple(_safe_deepcopy(item, _memo) for item in value)
+    if isinstance(value, set):
+        return {_safe_deepcopy(item, _memo) for item in value}
+    try:
+        return copy.deepcopy(value)
+    except Exception:
+        return value
+
+
 def build_headless_ok_config(
     base_config: dict[str, Any],
     plugin_settings: dict[str, Any],
 ) -> dict[str, Any]:
     """Create a headless runtime copy of upstream src/config.py without mutating the original."""
-    cfg = copy.deepcopy(base_config)
+    cfg = _safe_deepcopy(base_config)
     cloud = plugin_settings.get("cloud", {})
 
     # Disable Qt GUI and desktop-only custom tabs so OK initializes HeadlessApp cleanly

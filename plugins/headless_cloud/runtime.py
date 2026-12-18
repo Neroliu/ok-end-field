@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import platform
+import signal
 import subprocess
 import sys
 import threading
@@ -149,6 +150,7 @@ class HeadlessRuntime:
         self._task_stop_event = threading.Event()
         self._task_lock = threading.Lock()
         self._task_thread: threading.Thread | None = None
+        self._worker_generation: int = 0
         self._worker_proc: subprocess.Popen[str] | None = None
         self._worker_status_path: Path | None = None
         self._worker_preview_path: Path | None = None
@@ -500,7 +502,7 @@ class HeadlessRuntime:
     def handle_maintenance(self, err: ServerMaintenanceError, *, account_tag: str = "default") -> dict[str, Any]:
         logger.error("Server maintenance detected: %s | detail=%s", err, err.detail)
         self._task_stop_event.set()
-        self._stop_ok_executor()
+        self._stop_ok_executor(force=True)
         mcfg = self.settings_store.get().get("maintenance") or {}
         if mcfg.get("auto_exit", True):
             self.stop_browser(purpose="task")
@@ -528,20 +530,89 @@ class HeadlessRuntime:
         self.task_status.update(status_update)
         return {"maintenance": self.cloud.maintenance_info, "notification": notify_res}
 
-    def _stop_ok_executor(self) -> None:
-        if self._ok_instance is None:
+    def _stop_ok_executor(self, *, force: bool = False) -> None:
+        ok_inst = self._ok_instance
+        if ok_inst is None:
             return
-        executor = getattr(self._ok_instance, "task_executor", None)
+        executor = getattr(ok_inst, "task_executor", None)
         if executor is not None:
             try:
                 executor.pause()
             except Exception:
                 pass
+            current_task = getattr(executor, "current_task", None)
+            if current_task is not None:
+                try:
+                    current_task.disable()
+                except Exception:
+                    pass
             for t in getattr(executor, "onetime_tasks", []):
                 try:
                     t.disable()
                 except Exception:
                     pass
+            if force:
+                ex_exit = getattr(executor, "exit_event", None)
+                if ex_exit is not None and callable(getattr(ex_exit, "set", None)):
+                    try:
+                        ex_exit.set()
+                    except Exception:
+                        pass
+                stop_fn = getattr(executor, "stop", None)
+                if callable(stop_fn):
+                    try:
+                        stop_fn()
+                    except Exception:
+                        pass
+        if force:
+            ok_exit = getattr(ok_inst, "exit_event", None)
+            if ok_exit is not None and callable(getattr(ok_exit, "set", None)):
+                try:
+                    ok_exit.set()
+                except Exception:
+                    pass
+
+    def _terminate_worker_proc(
+        self,
+        proc: subprocess.Popen[str] | None,
+        *,
+        terminate_timeout: float = 3.0,
+        kill_timeout: float = 2.0,
+    ) -> None:
+        """Escalate stopping an isolated task worker: cooperative SIGTERM -> SIGKILL."""
+        if proc is None or proc.poll() is not None:
+            return
+        logger.info("Stopping isolated OK-EF task worker (pid=%d)...", proc.pid)
+        try:
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    return
+                except Exception:
+                    proc.terminate()
+            else:
+                proc.terminate()
+            proc.wait(timeout=max(0.1, float(terminate_timeout)))
+            return
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            return
+        logger.warning("Isolated OK-EF task worker (pid=%d) ignored SIGTERM; escalating to SIGKILL.", proc.pid)
+        try:
+            if os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    return
+                except Exception:
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=max(0.1, float(kill_timeout)))
+        except Exception:
+            pass
 
     # ── Task execution & structured Chinese task/global config ──
 
@@ -655,7 +726,7 @@ class HeadlessRuntime:
         tasks: list[str | int],
         *,
         account_tag: str | None = None,
-        exit_browser_after: bool = False,
+        exit_browser_after: bool = True,
         notify: bool = True,
         isolate_worker: bool | None = None,
     ) -> dict[str, Any]:
@@ -668,6 +739,8 @@ class HeadlessRuntime:
                 return {"started": False, "message": "已有任务正在运行中"}
             self._task_stop_event.clear()
             self._worker_cloud_status = None
+            self._worker_generation += 1
+            worker_gen = self._worker_generation
             run_id = uuid.uuid4().hex[:12]
             self.task_status.update(
                 {
@@ -688,6 +761,7 @@ class HeadlessRuntime:
             self._task_thread = threading.Thread(
                 target=target_fn,
                 args=(pairs, account_tag, exit_browser_after, notify),
+                kwargs={"worker_gen": worker_gen},
                 daemon=True,
                 name="HeadlessTaskWorker",
             )
@@ -707,6 +781,8 @@ class HeadlessRuntime:
         account_tag: str | None,
         exit_browser_after: bool,
         notify: bool,
+        *,
+        worker_gen: int | None = None,
     ) -> int:
         tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
         if self._browser_capture is not None:
@@ -751,17 +827,19 @@ class HeadlessRuntime:
 
         exit_code = EXIT_ERROR
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                bufsize=1,
-                cwd=str(self.repo_root),
-                env=worker_env,
-            )
+            popen_kwargs: dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "bufsize": 1,
+                "cwd": str(self.repo_root),
+                "env": worker_env,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             self._worker_proc = proc
             if proc.stdout is not None:
                 for raw_line in proc.stdout:
@@ -804,14 +882,15 @@ class HeadlessRuntime:
         finally:
             self._worker_proc = None
             self._worker_cloud_status = None
-            self.task_status.update(
-                {
-                    "running": False,
-                    "current_task": None,
-                    "current_task_name": None,
-                    "finished_at": self.task_status.get("finished_at") or datetime.now().isoformat(timespec="seconds"),
-                }
-            )
+            if worker_gen is None or worker_gen == self._worker_generation:
+                self.task_status.update(
+                    {
+                        "running": False,
+                        "current_task": None,
+                        "current_task_name": None,
+                        "finished_at": self.task_status.get("finished_at") or datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
             for p in (status_path, preview_path):
                 try:
                     if p.exists():
@@ -868,6 +947,7 @@ class HeadlessRuntime:
         *,
         status_path: Path | None = None,
         preview_path: Path | None = None,
+        worker_gen: int | None = None,
     ) -> int:
         tag = account_tag or (self.settings_store.get().get("cloud") or {}).get("account_tag") or "default"
         exit_code = EXIT_OK
@@ -994,17 +1074,25 @@ class HeadlessRuntime:
             preview_stop.set()
             if preview_thread is not None and preview_thread.is_alive():
                 preview_thread.join(timeout=2.0)
-            if exit_browser_after:
-                self.stop_browser(purpose="task")
-                self.shutdown_ok()
-            self.task_status.update(
-                {
-                    "running": False,
-                    "current_task": None,
-                    "current_task_name": None,
-                    "finished_at": datetime.now().isoformat(timespec="seconds"),
-                }
-            )
+            is_current_worker = worker_gen is None or worker_gen == self._worker_generation
+            if is_current_worker and (exit_browser_after or self._task_stop_event.is_set() or self.exit_event.is_set()):
+                try:
+                    self.stop_browser(purpose="task")
+                except Exception as e:
+                    logger.warning("Post-task stop_browser error: %s", e)
+                try:
+                    self.shutdown_ok()
+                except Exception as e:
+                    logger.warning("Post-task shutdown_ok error: %s", e)
+            if is_current_worker:
+                self.task_status.update(
+                    {
+                        "running": False,
+                        "current_task": None,
+                        "current_task_name": None,
+                        "finished_at": datetime.now().isoformat(timespec="seconds"),
+                    }
+                )
             self._write_worker_status(status_path, exit_code=exit_code)
         return exit_code
 
@@ -1066,32 +1154,62 @@ class HeadlessRuntime:
                 raise err
             raise RuntimeError(str(err))
 
-    def stop_tasks(self) -> dict[str, Any]:
+    def stop_tasks(self, *, join_timeout: float = 6.0) -> dict[str, Any]:
         self._task_stop_event.set()
         proc = self._worker_proc
         if proc is not None and proc.poll() is None:
-            logger.info("Stopping isolated OK-EF task worker (pid=%d)...", proc.pid)
-            try:
-                proc.terminate()
-                proc.wait(timeout=6.0)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=3.0)
-                except Exception:
-                    pass
-        self._stop_ok_executor()
+            self._terminate_worker_proc(proc, terminate_timeout=3.0, kill_timeout=2.0)
+        self._stop_ok_executor(force=True)
         worker_thread = self._task_thread
+        total_join = max(0.0, float(join_timeout))
         if (
             worker_thread is not None
             and worker_thread.is_alive()
             and threading.current_thread() is not worker_thread
         ):
-            worker_thread.join(timeout=5.0)
-        if worker_thread is None or not worker_thread.is_alive():
-            self.task_status["running"] = False
-            self.task_status["current_task"] = None
-            self.task_status["current_task_name"] = None
+            first_wait = min(2.5, total_join)
+            worker_thread.join(timeout=first_wait)
+            if worker_thread.is_alive():
+                logger.warning("In-process OK-EF task worker still alive after %.1fs; forcing browser/OK teardown.", first_wait)
+                try:
+                    self.stop_browser(purpose="task")
+                except Exception as e:
+                    logger.debug("Forced stop_browser during stop_tasks failed: %s", e)
+                try:
+                    self.shutdown_ok()
+                except Exception as e:
+                    logger.debug("Forced shutdown_ok during stop_tasks failed: %s", e)
+                rem = max(0.0, total_join - first_wait)
+                if rem > 0:
+                    worker_thread.join(timeout=rem)
+        if self._browser_capture is not None:
+            try:
+                self.stop_browser(purpose="task")
+            except Exception as e:
+                logger.debug("Post-stop stop_browser failed: %s", e)
+        if self._ok_instance is not None:
+            try:
+                self.shutdown_ok()
+            except Exception as e:
+                logger.debug("Post-stop shutdown_ok failed: %s", e)
+        with self._task_lock:
+            if (
+                worker_thread is not None
+                and worker_thread.is_alive()
+                and threading.current_thread() is not worker_thread
+            ):
+                self._worker_generation += 1
+            if self.task_status.get("running"):
+                self.task_status["running"] = False
+                self.task_status["current_task"] = None
+                self.task_status["current_task_name"] = None
+                if self.task_status.get("last_result") is None:
+                    self.task_status["last_result"] = "cancelled"
+                    self.task_status["last_exit_code"] = EXIT_CANCELLED
+                    self.task_status["last_error"] = "任务已中止"
+                self.task_status["finished_at"] = (
+                    self.task_status.get("finished_at") or datetime.now().isoformat(timespec="seconds")
+                )
         return dict(self.task_status)
 
     # ── Native task config files (configs/*.json) ──

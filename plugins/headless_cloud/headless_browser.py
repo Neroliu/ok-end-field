@@ -360,7 +360,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             return
         if not self.loop.is_running():
             raise CaptureException("Playwright background event loop is not running; cannot start browser.")
-        self.run_in_loop(self._start_browser_async())
+        nav_timeout = max(30.0, float(self.config.get("navigation_timeout", 60) or 60))
+        self.run_in_loop(self._start_browser_async(), timeout=max(90.0, nav_timeout + 30.0))
         if not self.connected():
             raise CaptureException("Browser started without an active connected page.")
 
@@ -606,9 +607,32 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             self._cdp = None
         if self.page is not None:
             try:
-                if not self._owns_browser and self.browser is not None and len(self.browser.pages) <= 1:
-                    # Keep the shared external Chromium alive by parking its last tab on about:blank
-                    await self.page.goto("about:blank", timeout=5000)
+                open_count = (
+                    len([p for p in list(self.browser.pages) if not p.is_closed()])
+                    if self.browser is not None
+                    else 0
+                )
+                if not self._owns_browser and self.browser is not None and open_count <= 1:
+                    # Clear beforeunload guards & close active WebRTC peers so parking on about:blank never hangs
+                    try:
+                        await asyncio.wait_for(
+                            self.page.evaluate(
+                                "() => { try { window.onbeforeunload = null; } catch (e) {} "
+                                "try { for (const pc of (window.__okPeerConnections || [])) { "
+                                "try { pc.close(); } catch (e) {} } } catch (e) {} }"
+                            ),
+                            timeout=1.5,
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        # Keep the shared external Chromium alive by parking its last tab on about:blank
+                        await self.page.goto("about:blank", timeout=5000)
+                    except Exception:
+                        try:
+                            await self.page.close()
+                        except Exception:
+                            pass
                 else:
                     await self.page.close()
             except Exception:
@@ -651,6 +675,10 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                 self.loop.close()
             except Exception:
                 pass
+        self.page = None
+        self.browser = None
+        self._cdp = None
+        self._cdp_browser = None
         self._frame_source = None
 
     # ── Frame capture (OK-EF BaseCaptureMethod interface) ──

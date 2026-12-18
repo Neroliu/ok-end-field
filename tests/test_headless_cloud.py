@@ -959,3 +959,196 @@ def test_hook_signatures_topmost_no_proxy_and_cdp_diagnostics(tmp_path: Path, mo
         assert fresh_page.goto_urls == ["https://endfield.hypergryph.com/cloud"]
     finally:
         cap2.close()
+
+
+def test_pickle_lock_safe_catalog_nonblocking_status_and_stop_cleanup(tmp_path: Path):
+    """Regression tests for live production bugs:
+    1. cannot pickle '_thread.lock' object when live tasks have bound methods or Lock-backed Configs
+    2. Non-blocking GET /api/health & GET /api/task/status under slow browser I/O
+    3. stop_tasks() escalating cooperative -> force browser/OK teardown & guaranteed post-task cleanup
+    """
+    import asyncio
+    import copy
+    import threading
+    import time
+    import types
+    from plugins.headless_cloud.config_overlay import build_headless_ok_config
+    from plugins.headless_cloud.server import _is_fast_api_route, create_starlette_app
+
+    class _LockedConfigDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._lock = threading.Lock()
+
+    class _FakeDailyTask:
+        name = "Daily Task"
+        description = "Daily"
+        group_name = "Daily"
+
+        def __init__(self):
+            self._lock = threading.Lock()
+            self.default_config = _LockedConfigDict({"Enable": True, "Nested": _LockedConfigDict({"A": 1})})
+            self.config = _LockedConfigDict({"Enable": True})
+            self.config_description = {"Enable": "desc"}
+            self.config_type = {
+                "Action": {"type": "button", "callback": self.on_click},
+            }
+
+        def on_click(self):
+            return None
+
+    _FakeDailyTask.__name__ = "DailyTask"
+    live_daily = _FakeDailyTask()
+
+    # Raw copy.deepcopy reproduces "cannot pickle '_thread.lock' object"
+    try:
+        copy.deepcopy(live_daily.config_type)
+        assert False, "Expected TypeError from raw deepcopy of bound method on lock-holding task"
+    except TypeError as err:
+        assert "_thread.lock" in str(err)
+
+    fake_ok = types.SimpleNamespace(
+        task_executor=types.SimpleNamespace(onetime_tasks=[live_daily], trigger_tasks=[]),
+    )
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "headless_cloud.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    rt._ok_instance = fake_ok
+    svc = HeadlessApiService(rt, access_token="")
+
+    st, tasks_resp = svc.handle_json("GET", "/api/tasks")
+    assert st == 200 and tasks_resp["success"] is True
+
+    st, put_resp = svc.handle_json("PUT", "/api/tasks/DailyTask/config", body={"Enable": False})
+    assert st == 200 and put_resp["data"]["config"]["Enable"] is False
+
+    started: list[Any] = []
+    rt._run_tasks_worker = lambda *a, **kw: (started.append(a) or 0)  # type: ignore[method-assign]
+    st, run_resp = svc.handle_json(
+        "POST",
+        "/api/task/run",
+        body={"tasks": ["DailyTask"], "isolate_worker": False, "notify": False},
+    )
+    assert st == 200 and run_resp["success"] is True
+    if rt._task_thread is not None:
+        rt._task_thread.join(timeout=3.0)
+    assert len(started) == 1
+
+    base_cfg = {"browser": {"url": "https://example.com"}, "unpicklable": threading.Lock()}
+    built = build_headless_ok_config(base_cfg, rt.settings_store.get())
+    assert built["unpicklable"] is base_cfg["unpicklable"]
+    assert built["browser"] is not base_cfg["browser"]
+
+    # Non-blocking status/health endpoints
+    assert _is_fast_api_route("GET", "/api/health", {}) is True
+    assert _is_fast_api_route("GET", "/api/task/status", {}) is True
+    assert _is_fast_api_route("PUT", "/api/tasks/DailyTask/config", {}) is True
+    assert _is_fast_api_route("GET", "/api/cloudgame/status", {"inspect": "false"}) is True
+    assert _is_fast_api_route("GET", "/api/cloudgame/status", {"inspect": "true"}) is False
+    assert _is_fast_api_route("POST", "/api/cloudgame/enter", {}) is False
+
+    try:
+        import httpx
+        import starlette  # noqa: F401
+    except ImportError:
+        httpx = None
+
+    if httpx is not None:
+        blocker = threading.Event()
+        orig_enter = rt.cloud.enter_game
+        rt.cloud.enter_game = lambda **kw: (blocker.wait(timeout=5.0), {"ok": True, "message": "done"})[1]  # type: ignore[method-assign]
+        app = create_starlette_app(rt, access_token="tok")
+
+        async def _probe():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                slow_task = asyncio.create_task(
+                    client.post("/api/cloudgame/enter", json={}, headers={"X-Access-Token": "tok"})
+                )
+                await asyncio.sleep(0.05)
+                t0 = time.monotonic()
+                r_health = await client.get("/api/health")
+                r_status = await client.get("/api/task/status", headers={"X-Access-Token": "tok"})
+                elapsed = time.monotonic() - t0
+                blocker.set()
+                await slow_task
+                return r_health.status_code, r_status.status_code, elapsed
+
+        try:
+            h_code, s_code, elapsed = asyncio.run(_probe())
+            assert h_code == 200
+            assert s_code == 200
+            assert elapsed < 1.0
+        finally:
+            blocker.set()
+            rt.cloud.enter_game = orig_enter  # type: ignore[method-assign]
+
+    # stop_tasks() forces executor stop + browser close + shutdown_ok on stuck in-process worker
+    rt2 = HeadlessRuntime(
+        settings_path=tmp_path / "rt2.json",
+        configs_dir=tmp_path / "configs2",
+        logs_dir=tmp_path / "logs2",
+    )
+    stuck_gate = threading.Event()
+    events: list[str] = []
+
+    class _FakeExec:
+        current_task = None
+        onetime_tasks: list[Any] = []
+        exit_event = threading.Event()
+
+        def pause(self):
+            events.append("pause")
+
+        def stop(self):
+            events.append("exec_stop")
+
+    fake_ok2 = types.SimpleNamespace(
+        exit_event=threading.Event(),
+        task_executor=_FakeExec(),
+        quit=lambda: events.append("ok_quit"),
+    )
+
+    class _FakeCap:
+        def connected(self):
+            return True
+
+        def close(self):
+            events.append("browser_close")
+            stuck_gate.set()
+
+    rt2._ok_instance = fake_ok2
+    rt2._browser_capture = _FakeCap()  # type: ignore[assignment]
+    rt2.task_status["running"] = True
+    rt2.task_status["last_result"] = None
+    t_stuck = threading.Thread(target=lambda: stuck_gate.wait(timeout=5.0), daemon=True)
+    rt2._task_thread = t_stuck
+    t_stuck.start()
+
+    st_after = rt2.stop_tasks(join_timeout=0.3)
+    assert st_after["running"] is False
+    assert "pause" in events
+    assert "exec_stop" in events
+    assert fake_ok2.exit_event.is_set()
+    assert "browser_close" in events
+    assert "ok_quit" in events
+    assert rt2._browser_capture is None
+    assert rt2._ok_instance is None
+
+    # Post-task cleanup runs shutdown_ok and resets running=False even if stop_browser raises on failure
+    rt3 = HeadlessRuntime(
+        settings_path=tmp_path / "rt3.json",
+        configs_dir=tmp_path / "configs3",
+        logs_dir=tmp_path / "logs3",
+    )
+    cleanup_events: list[str] = []
+    rt3.ensure_browser_started = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
+    rt3.stop_browser = lambda **kw: (cleanup_events.append("stop_browser"), (_ for _ in ()).throw(RuntimeError("close failed")))[1]  # type: ignore[method-assign]
+    rt3.shutdown_ok = lambda: cleanup_events.append("shutdown_ok")  # type: ignore[method-assign]
+    rc = rt3.run_tasks_blocking(["DailyTask"], exit_browser_after=True, notify=False)
+    assert rc != 0
+    assert cleanup_events == ["stop_browser", "shutdown_ok"]
+    assert rt3.get_task_status()["running"] is False
