@@ -433,6 +433,84 @@ class HeadlessRuntime:
             except Exception:
                 pass
 
+    @staticmethod
+    def _reset_ok_exit_event(ok_cls: Any = None) -> None:
+        """Replace class attribute OK.exit_event with a fresh unset ExitEvent."""
+        try:
+            import ok as ok_mod
+        except Exception:
+            return
+        if ok_cls is None:
+            ok_cls = getattr(ok_mod, "OK", None)
+        exit_event_cls = getattr(ok_mod, "ExitEvent", None)
+        if exit_event_cls is None:
+            try:
+                from ok.util.handler import ExitEvent as _ExitEvent
+
+                exit_event_cls = _ExitEvent
+            except Exception:
+                exit_event_cls = None
+        if ok_cls is not None:
+            if callable(exit_event_cls):
+                ok_cls.exit_event = exit_event_cls()
+            else:
+                cur = getattr(ok_cls, "exit_event", None)
+                if cur is not None:
+                    try:
+                        ok_cls.exit_event = type(cur)()
+                    except Exception:
+                        clear_fn = getattr(cur, "clear", None)
+                        if callable(clear_fn):
+                            clear_fn()
+        og = getattr(ok_mod, "og", None)
+        if og is not None:
+            try:
+                setattr(og, "exit_event", None)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _disconnect_ok_subscribers(ok_inst: Any) -> None:
+        """Disconnect communicate.* callbacks leaked by HeadlessApp / Screenshot / TaskExecutor."""
+        try:
+            from ok.core.events import communicate
+        except Exception:
+            return
+
+        def _safe_disconnect(signal_name: str, cb: Any) -> None:
+            if not callable(cb):
+                return
+            sig = getattr(communicate, signal_name, None)
+            disc = getattr(sig, "disconnect", None)
+            if callable(disc):
+                try:
+                    disc(cb)
+                except Exception:
+                    pass
+
+        inst_dict = getattr(ok_inst, "__dict__", {})
+        headless_app = getattr(ok_inst, "_headless_app", None)
+        if headless_app is None and "headless_app" in inst_dict:
+            headless_app = inst_dict.get("headless_app")
+        if headless_app is not None:
+            _safe_disconnect("quit", getattr(headless_app, "quit", None))
+            _safe_disconnect("notification", getattr(headless_app, "show_notification", None))
+
+        gui_app = getattr(ok_inst, "_app", None)
+        if gui_app is not None:
+            _safe_disconnect("quit", getattr(gui_app, "quit", None))
+
+        screenshot = getattr(ok_inst, "screenshot", None)
+        if screenshot is not None:
+            _safe_disconnect("draw_box", getattr(screenshot, "draw_box", None))
+            _safe_disconnect("clear_box", getattr(screenshot, "clear_box", None))
+            _safe_disconnect("screenshot", getattr(screenshot, "screenshot", None))
+
+        executor = getattr(ok_inst, "task_executor", None)
+        blur_proc = getattr(executor, "blur_overlay_processor", None) if executor is not None else None
+        if blur_proc is not None:
+            _safe_disconnect("window", getattr(blur_proc, "set_visible", None))
+
     def shutdown_ok(self) -> None:
         """Release the in-process OK-EF engine (OCR / FeatureSet / TaskExecutor) and trim heap."""
         if self._ok_instance is not None:
@@ -442,14 +520,26 @@ class HeadlessRuntime:
                 ok_inst.quit()
             except Exception as e:
                 logger.debug("Error quitting OK instance: %s", e)
+            self._disconnect_ok_subscribers(ok_inst)
             try:
                 from ok import og
 
-                for attr in ("ok", "executor", "task_manager", "device_manager", "app", "global_config"):
+                for attr in (
+                    "ok",
+                    "executor",
+                    "task_manager",
+                    "device_manager",
+                    "app",
+                    "global_config",
+                    "exit_event",
+                    "handler",
+                    "my_app",
+                ):
                     if hasattr(og, attr):
                         setattr(og, attr, None)
             except Exception:
                 pass
+            self._reset_ok_exit_event()
             release_posix_mutex()
             self._trim_process_memory()
             logger.info("Released in-process OK-EF runtime to reclaim memory.")
@@ -559,6 +649,7 @@ class HeadlessRuntime:
         from ok import OK
         from src.config import config as upstream_config
 
+        self._reset_ok_exit_event(OK)
         headless_cfg = build_headless_ok_config(upstream_config, self.settings_store.get())
         headless_cfg["config_folder"] = str(self.configs_dir)
         headless_cfg["screenshots_folder"] = str(self.logs_dir / "screenshots")

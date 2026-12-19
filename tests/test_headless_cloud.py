@@ -2451,3 +2451,213 @@ def test_task_catalog_i18n_options_and_ast_schema_regression(tmp_path: Path):
     assert built[0]["option_labels"] == {"valley4": "四号谷地"}
 
 
+def test_ensure_ok_initialized_resets_exit_event_and_cleans_communicate_across_cycles(tmp_path: Path) -> None:
+    import sys
+    import threading
+    import types
+    from unittest import mock
+
+    class _FakeSignal:
+        def __init__(self) -> None:
+            self._subscribers: list[Any] = []
+
+        def connect(self, cb: Any) -> None:
+            if cb not in self._subscribers:
+                self._subscribers.append(cb)
+
+        def disconnect(self, cb: Any = None) -> None:
+            if cb is None:
+                self._subscribers.clear()
+            elif cb in self._subscribers:
+                self._subscribers.remove(cb)
+
+    class _FakeCommunicate:
+        def __init__(self) -> None:
+            for name in ("quit", "notification", "draw_box", "clear_box", "screenshot", "window"):
+                setattr(self, name, _FakeSignal())
+
+    class _FakeExitEvent(threading.Event):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_stops: list[Any] = []
+
+        def bind_stop(self, obj: Any) -> None:
+            if self.is_set():
+                obj.stop()
+            else:
+                self.to_stops.append(obj)
+
+        def set(self) -> None:
+            super().set()
+            for obj in list(self.to_stops):
+                obj.stop()
+
+    communicate = _FakeCommunicate()
+    og = types.SimpleNamespace(
+        ok=None,
+        executor=None,
+        task_manager=None,
+        device_manager=None,
+        app=None,
+        global_config=None,
+        exit_event=None,
+        handler=None,
+        my_app=None,
+    )
+
+    class _FakeOverlay:
+        def __init__(self, ev: _FakeExitEvent) -> None:
+            self.stopped = False
+            ev.bind_stop(self)
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class _FakeHeadlessApp:
+        def __init__(self, ev: _FakeExitEvent) -> None:
+            self.exit_event = ev
+            self.overlay = _FakeOverlay(ev)
+            communicate.quit.connect(self.quit)
+            communicate.notification.connect(self.show_notification)
+
+        def show_notification(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def quit(self) -> None:
+            # Mirrors ok-script 3.x: disconnects notification but leaks communicate.quit
+            communicate.notification.disconnect(self.show_notification)
+            self.exit_event.set()
+
+    class _FakeScreenshot:
+        def __init__(self) -> None:
+            communicate.draw_box.connect(self.draw_box)
+            communicate.clear_box.connect(self.clear_box)
+            communicate.screenshot.connect(self.screenshot)
+
+        def draw_box(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def clear_box(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def screenshot(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    class _FakeBlurProcessor:
+        def set_visible(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    class _FakeOK:
+        # Class attribute — mirrors ok.OK.exit_event = ExitEvent()
+        exit_event = _FakeExitEvent()
+
+        def __init__(self, cfg: dict[str, Any]) -> None:
+            self.config = cfg
+            self.exit_event = type(self).exit_event
+            self.screenshot = _FakeScreenshot()
+            self._blur = _FakeBlurProcessor()
+            communicate.window.connect(self._blur.set_visible)
+            self.task_executor = types.SimpleNamespace(
+                onetime_tasks=[],
+                blur_overlay_processor=self._blur,
+            )
+            self.device_manager = types.SimpleNamespace(
+                config={},
+                device_dict={"browser": {"connected": False}},
+                capture_method=None,
+                interaction=None,
+                update_browser_device=lambda: None,
+            )
+            self._headless_app = _FakeHeadlessApp(self.exit_event)
+            og.ok = self
+            og.executor = self.task_executor
+            og.device_manager = self.device_manager
+            og.app = self._headless_app
+            og.exit_event = self.exit_event
+            og.handler = object()
+            og.my_app = object()
+
+        def quit(self) -> None:
+            self.exit_event.set()
+            if self._headless_app is not None:
+                self._headless_app.quit()
+
+    fake_ok_mod = types.ModuleType("ok")
+    fake_ok_mod.OK = _FakeOK  # type: ignore[attr-defined]
+    fake_ok_mod.ExitEvent = _FakeExitEvent  # type: ignore[attr-defined]
+    fake_ok_mod.og = og  # type: ignore[attr-defined]
+
+    fake_ok_core = types.ModuleType("ok.core")
+    fake_ok_events = types.ModuleType("ok.core.events")
+    fake_ok_events.communicate = communicate  # type: ignore[attr-defined]
+    fake_ok_util = types.ModuleType("ok.util")
+    fake_ok_handler = types.ModuleType("ok.util.handler")
+    fake_ok_handler.ExitEvent = _FakeExitEvent  # type: ignore[attr-defined]
+    fake_src_mod = types.ModuleType("src")
+    fake_src_config = types.ModuleType("src.config")
+    fake_src_config.config = {"onetime_tasks": [], "trigger_tasks": []}  # type: ignore[attr-defined]
+
+    stub_mods = {
+        "ok": fake_ok_mod,
+        "ok.core": fake_ok_core,
+        "ok.core.events": fake_ok_events,
+        "ok.util": fake_ok_util,
+        "ok.util.handler": fake_ok_handler,
+        "src": fake_src_mod,
+        "src.config": fake_src_config,
+    }
+
+    with mock.patch.dict(sys.modules, stub_mods):
+        rt = HeadlessRuntime(
+            settings_path=tmp_path / "headless_cloud.json",
+            configs_dir=tmp_path / "configs",
+            logs_dir=tmp_path / "logs",
+        )
+        rt.bootstrap = lambda: {}  # type: ignore[method-assign]
+
+        # Cycle 1
+        ok1 = rt.ensure_ok_initialized()
+        ev1 = ok1.exit_event
+        assert not ev1.is_set()
+        assert not ok1._headless_app.overlay.stopped
+        assert len(communicate.quit._subscribers) == 1
+        assert len(communicate.draw_box._subscribers) == 1
+        assert len(communicate.window._subscribers) == 1
+
+        rt.shutdown_ok()
+        assert ev1.is_set()
+        assert ok1._headless_app.overlay.stopped
+        assert _FakeOK.exit_event is not ev1
+        assert not _FakeOK.exit_event.is_set()
+        assert og.exit_event is None
+        assert og.handler is None
+        assert og.my_app is None
+        assert communicate.quit._subscribers == []
+        assert communicate.notification._subscribers == []
+        assert communicate.draw_box._subscribers == []
+        assert communicate.clear_box._subscribers == []
+        assert communicate.screenshot._subscribers == []
+        assert communicate.window._subscribers == []
+
+        # Even if OK.exit_event was externally poisoned before Run #2, ensure_ok_initialized resets it
+        poisoned_ev = _FakeOK.exit_event
+        poisoned_ev.set()
+
+        # Cycle 2
+        ok2 = rt.ensure_ok_initialized()
+        ev2 = ok2.exit_event
+        assert ev2 is not ev1
+        assert ev2 is not poisoned_ev
+        assert not ev2.is_set()
+        assert not ok2._headless_app.overlay.stopped
+        assert communicate.quit._subscribers == [ok2._headless_app.quit]
+        assert len(communicate.draw_box._subscribers) == 1
+        assert len(communicate.window._subscribers) == 1
+
+        rt.shutdown_ok()
+        assert ev2.is_set()
+        assert communicate.quit._subscribers == []
+        assert communicate.draw_box._subscribers == []
+        assert communicate.window._subscribers == []
+
+
