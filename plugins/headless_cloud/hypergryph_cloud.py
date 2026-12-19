@@ -180,6 +180,400 @@ AGREE_CHECKBOX_SELECTORS = [
     "[class*='agree']",
 ]
 
+AGREEMENT_MODAL_KEYWORDS = (
+    "游戏条款与政策",
+    "条款与政策",
+    "云游戏使用许可",
+    "同意以下协议",
+    "协议内容有更新",
+    "第三方信息共享清单",
+    "用户协议",
+    "隐私政策",
+    "隐私协议",
+    "服务协议",
+    "协议更新",
+    "个人信息保护",
+    "儿童隐私",
+    "使用条款",
+    "许可及服务协议",
+    "云游戏服务协议",
+    "云游戏用户协议",
+    "免责声明",
+)
+
+AGREEMENT_ACCEPT_BUTTON_LABELS = (
+    "同意并继续",
+    "同意并登录",
+    "同意并进入",
+    "同意以上协议",
+    "确认同意",
+    "确认并同意",
+    "阅读并同意",
+    "我已阅读并同意",
+    "已阅读并同意",
+    "全部同意",
+    "同意协议",
+    "同意",
+    "接受",
+    "确认",
+    "我知道了",
+)
+
+AGREEMENT_REJECT_BUTTON_LABELS = (
+    "不同意",
+    "拒绝",
+    "暂不同意",
+    "取消",
+    "退出",
+    "关闭",
+    "放弃",
+    "暂不",
+    "残忍拒绝",
+)
+
+_ACCEPT_AGREEMENT_MODAL_JS = """async (cfg) => {
+    const keywords = Array.isArray(cfg && cfg.keywords) ? cfg.keywords : [];
+    const acceptLabels = Array.isArray(cfg && cfg.accept_labels) ? cfg.accept_labels : [];
+    const rejectLabels = Array.isArray(cfg && cfg.reject_labels) ? cfg.reject_labels : [];
+    const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const empty = {
+        found: false,
+        accepted: false,
+        disabled: false,
+        button: '',
+        label: '',
+        scrolled: false,
+        checked: false,
+        excerpt: '',
+    };
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const readText = (el) => {
+        if (!el) return '';
+        if (el.tagName === 'INPUT') return norm(el.value || '');
+        return norm(el.innerText || el.textContent || '');
+    };
+    const isVisible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 8 && r.height >= 8;
+    };
+    const isDisabled = (el, stopAt) => {
+        let cur = el;
+        for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement) {
+            if (cur.disabled === true) return true;
+            if (cur.hasAttribute && cur.hasAttribute('disabled')) return true;
+            const aria = cur.getAttribute ? String(cur.getAttribute('aria-disabled') || '').toLowerCase() : '';
+            if (aria === 'true') return true;
+            const tag = String(cur.tagName || '').toUpperCase();
+            const role = String(cur.getAttribute ? cur.getAttribute('role') || '' : '').toLowerCase();
+            if (depth === 0 || tag === 'BUTTON' || role === 'button') {
+                const dc = cur.getAttribute ? String(cur.getAttribute('data-checked') || '').toLowerCase() : '';
+                if (dc === 'false') return true;
+            }
+            const cls = String(cur.className || '').toLowerCase();
+            if (/(^|[\\s_-])disabled($|[\\s_-])/.test(cls) || cls.includes('is-disabled') || cls.includes('btn-disabled')) {
+                return true;
+            }
+            if (stopAt && cur === stopAt) break;
+        }
+        return false;
+    };
+    const collectElements = (root) => {
+        const out = [];
+        const stack = [root];
+        while (stack.length) {
+            const node = stack.pop();
+            if (!node || !node.querySelectorAll) continue;
+            const els = node.querySelectorAll('*');
+            for (let i = 0; i < els.length; i++) {
+                const el = els[i];
+                out.push(el);
+                if (el.shadowRoot) stack.push(el.shadowRoot);
+            }
+        }
+        return out;
+    };
+    const hasAgreementText = (txt) => {
+        if (!txt) return false;
+        if (keywords.some((k) => txt.includes(k))) return true;
+        return /云游戏[^\\n]{0,16}(?:协议(?!点)|许可)/.test(txt);
+    };
+    const containsActiveLoginWidget = (container) => {
+        const nodes = collectElements(container);
+        for (const el of nodes) {
+            if (!isVisible(el)) continue;
+            const tag = String(el.tagName || '').toUpperCase();
+            if (tag === 'INPUT') {
+                const typ = String(el.type || '').toLowerCase();
+                const ph = String(el.placeholder || '');
+                if (typ === 'tel' || typ === 'password' || /(手机|电话|验证码|密码)/.test(ph)) {
+                    return true;
+                }
+            }
+            if (tag === 'IMG' || tag === 'CANVAS') {
+                const r = el.getBoundingClientRect();
+                const isSquare = r.width >= 64 && r.height >= 64 && Math.abs(r.width - r.height) <= Math.max(24, r.width * 0.25);
+                if (!isSquare) continue;
+                if (tag === 'IMG' && !(el.complete && Number(el.naturalWidth || 0) >= 64 && Number(el.naturalHeight || 0) >= 64)) {
+                    continue;
+                }
+                let cur = el;
+                for (let d = 0; cur && d < 4; d++, cur = cur.parentElement) {
+                    const meta = (String(cur.className || '') + ' ' + String(cur.id || '') + ' ' + String(cur.alt || '')).toLowerCase();
+                    if (meta.includes('qrcodeimage') || meta.includes('scanlogin') || meta.includes('qrcode')) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+    const isModalCandidate = (el, isChildFrame) => {
+        if (!el || el === document.documentElement) return false;
+        if (!isVisible(el)) return false;
+        const r = el.getBoundingClientRect();
+        if (r.width < 200 || r.height < 100) return false;
+        if (el === document.body) return Boolean(isChildFrame);
+        const role = String(el.getAttribute ? el.getAttribute('role') || '' : '').toLowerCase();
+        const ariaModal = String(el.getAttribute ? el.getAttribute('aria-modal') || '' : '').toLowerCase();
+        if (role === 'dialog' || role === 'alertdialog' || ariaModal === 'true' || el.tagName === 'DIALOG') {
+            return true;
+        }
+        const clsId = (String(el.className || '') + ' ' + String(el.id || '')).toLowerCase();
+        if (/(modal|dialog|popup|overlay|layer|drawer|agreement|protocol|policy|consent|terms|notice|prompt)/.test(clsId)) {
+            return true;
+        }
+        const st = window.getComputedStyle(el);
+        const z = Number(st.zIndex);
+        if (st.position === 'fixed') return true;
+        if (st.position === 'absolute' && Number.isFinite(z) && z >= 10) return true;
+        if (st.position === 'absolute' && Number.isFinite(z) && z >= 1 && el.parentElement) {
+            const pst = window.getComputedStyle(el.parentElement);
+            const pz = pst ? Number(pst.zIndex) : NaN;
+            if (pst && (pst.position === 'fixed' || (pst.position === 'absolute' && Number.isFinite(pz) && pz >= 10))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const isInsideLabelOrCheckbox = (el, stopAt) => {
+        let cur = el;
+        while (cur && cur !== stopAt) {
+            const tag = String(cur.tagName || '').toUpperCase();
+            if (tag === 'LABEL') return true;
+            const role = String(cur.getAttribute ? cur.getAttribute('role') || '' : '').toLowerCase();
+            if (role === 'checkbox') return true;
+            const cls = String(cur.className || '').toLowerCase();
+            if (cls.includes('checkbox')) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+    const findAcceptButton = (container) => {
+        const nodes = collectElements(container);
+        const btnTags = new Set(['BUTTON', 'INPUT', 'A', 'DIV', 'SPAN']);
+        let best = null;
+        for (let labelIdx = 0; labelIdx < acceptLabels.length; labelIdx++) {
+            const want = acceptLabels[labelIdx];
+            for (const el of nodes) {
+                const tag = String(el.tagName || '').toUpperCase();
+                const role = String(el.getAttribute ? el.getAttribute('role') || '' : '').toLowerCase();
+                if (!btnTags.has(tag) && role !== 'button') continue;
+                if (tag === 'INPUT') {
+                    const typ = String(el.type || '').toLowerCase();
+                    if (typ !== 'button' && typ !== 'submit') continue;
+                }
+                if (tag === 'A') {
+                    const href = String(el.getAttribute('href') || '').trim();
+                    if (href && !href.startsWith('#') && !href.toLowerCase().startsWith('javascript:')) continue;
+                }
+                const semantic = tag === 'BUTTON' || tag === 'INPUT' || role === 'button' ? 1 : 0;
+                if (!semantic && isInsideLabelOrCheckbox(el, container)) continue;
+                if (!isVisible(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 16 || r.height < 16) continue;
+                const txt = readText(el);
+                if (!txt || txt.includes('《') || txt.includes('》')) continue;
+                if (rejectLabels.some((rej) => txt.includes(rej))) continue;
+                const base = txt.replace(/[\\s(（]*\\d+\\s*[sS秒]?[)）]?\\s*$/, '').trim();
+                const exact = txt === want || base === want;
+                const nearMatch = want.length >= 4 && txt.includes(want) && txt.length <= want.length + 6;
+                if (!exact && !nearMatch) continue;
+                const dis = isDisabled(el, container);
+                const area = r.width * r.height;
+                const better =
+                    !best ||
+                    semantic > best.semantic ||
+                    (semantic === best.semantic && best.disabled && !dis) ||
+                    (semantic === best.semantic && best.disabled === dis && labelIdx < best.labelIdx) ||
+                    (semantic === best.semantic && best.disabled === dis && labelIdx === best.labelIdx && exact && !best.exact) ||
+                    (semantic === best.semantic && best.disabled === dis && labelIdx === best.labelIdx && exact === best.exact && area < best.area);
+                if (better) {
+                    best = { el, label: want, text: txt, disabled: dis, semantic, labelIdx, exact, area };
+                }
+            }
+        }
+        return best;
+    };
+
+    const isChildFrame = (() => {
+        try {
+            return window.self !== window.top;
+        } catch (e) {
+            return true;
+        }
+    })();
+
+    const allNodes = collectElements(document);
+    if (isChildFrame && document.body) allNodes.push(document.body);
+    let chosen = null;
+    for (const el of allNodes) {
+        if (!isModalCandidate(el, isChildFrame)) continue;
+        const txt = readText(el);
+        if (!hasAgreementText(txt)) continue;
+        if (containsActiveLoginWidget(el)) continue;
+        const btn = findAcceptButton(el);
+        if (!btn) continue;
+        const r = el.getBoundingClientRect();
+        const area = r.width * r.height;
+        const st = window.getComputedStyle(el);
+        const z = Number.isFinite(Number(st.zIndex)) ? Number(st.zIndex) : 0;
+        const isBody = el === document.body ? 1 : 0;
+        if (
+            !chosen ||
+            isBody < chosen.isBody ||
+            (isBody === chosen.isBody && area < chosen.area) ||
+            (isBody === chosen.isBody && area === chosen.area && z > chosen.z)
+        ) {
+            chosen = { el, txt, area, z, isBody };
+        }
+    }
+    if (!chosen) return empty;
+
+    const modal = chosen.el;
+    let scrolled = false;
+    const modalNodes = [modal, ...collectElements(modal)];
+    for (const el of modalNodes) {
+        if (!isVisible(el)) continue;
+        const sh = Number(el.scrollHeight || 0);
+        const ch = Number(el.clientHeight || 0);
+        if (sh > ch + 8 && ch >= 40) {
+            const before = Number(el.scrollTop || 0);
+            el.scrollTop = sh;
+            try {
+                el.dispatchEvent(new Event('scroll', { bubbles: true }));
+            } catch (e) {}
+            if (Number(el.scrollTop || 0) !== before || sh > ch + 8) {
+                scrolled = true;
+            }
+        }
+    }
+
+    let checked = false;
+    const nativeCbs = modalNodes.filter((el) => String(el.tagName || '').toUpperCase() === 'INPUT' && String(el.type || '').toLowerCase() === 'checkbox');
+    if (nativeCbs.length > 0) {
+        for (const cb of nativeCbs) {
+            if (cb.disabled || cb.checked) continue;
+            const st = window.getComputedStyle(cb);
+            const parentVis = cb.parentElement ? isVisible(cb.parentElement) : false;
+            if ((st && st.display !== 'none') || parentVis) {
+                cb.click();
+                checked = true;
+            }
+        }
+    } else {
+        const isCustomCb = (el) => {
+            const tag = String(el.tagName || '').toUpperCase();
+            if (tag === 'A' || tag === 'BUTTON') return false;
+            if (el.closest && (el.closest('a') || el.closest('button'))) return false;
+            const role = String(el.getAttribute ? el.getAttribute('role') || '' : '').toLowerCase();
+            const cls = String(el.className || '').toLowerCase();
+            const dc = String(el.getAttribute ? el.getAttribute('data-checked') || '' : '').toLowerCase();
+            return role === 'checkbox' || cls.includes('checkbox') || (tag === 'LABEL' && dc === 'false');
+        };
+        const isCbChecked = (el) => {
+            let cur = el;
+            for (let d = 0; cur && d < 3; d++, cur = cur.parentElement) {
+                if (cur.checked === true) return true;
+                const aria = String(cur.getAttribute ? cur.getAttribute('aria-checked') || '' : '').toLowerCase();
+                if (aria === 'true') return true;
+                const dc = String(cur.getAttribute ? cur.getAttribute('data-checked') || '' : '').toLowerCase();
+                if (dc === 'true') return true;
+                const cls = String(cur.className || '').toLowerCase();
+                if (/(^|[\\s_-])(checked|selected)($|[\\s_-])/.test(cls) || cls.includes('is-checked')) return true;
+                if (cur === modal) break;
+            }
+            return false;
+        };
+        const customCbs = modalNodes.filter((el) => el !== modal && isVisible(el) && isCustomCb(el));
+        for (const cb of customCbs) {
+            const hasNestedCb = customCbs.some((other) => other !== cb && cb.contains && cb.contains(other));
+            if (hasNestedCb) continue;
+            if (isCbChecked(cb)) continue;
+            const iconChild = collectElements(cb).find((ch) => {
+                const t = String(ch.tagName || '').toUpperCase();
+                if (t === 'A' || t === 'BUTTON') return false;
+                return String(ch.getAttribute ? ch.getAttribute('aria-hidden') || '' : '').toLowerCase() === 'true' && isVisible(ch);
+            });
+            (iconChild || cb).click();
+            checked = true;
+        }
+    }
+
+    // Yield briefly so React/Vue state updates (e.g. checkbox -> data-checked="true" & enabled handler) commit before clicking accept
+    if (scrolled || checked) {
+        await waitMs(80);
+        // Fallback: if a native checkbox remained unchecked after direct .click(), click its safe label icon
+        if (nativeCbs.length > 0) {
+            let retried = false;
+            for (const cb of nativeCbs) {
+                if (cb.disabled || cb.checked) continue;
+                const lbl = cb.parentElement && String(cb.parentElement.tagName || '').toUpperCase() === 'LABEL'
+                    ? cb.parentElement
+                    : (cb.closest ? cb.closest('label') : null);
+                if (!lbl) continue;
+                const safeTarget = collectElements(lbl).find((ch) => {
+                    const t = String(ch.tagName || '').toUpperCase();
+                    if (t === 'A' || t === 'BUTTON' || t === 'INPUT') return false;
+                    return String(ch.getAttribute ? ch.getAttribute('aria-hidden') || '' : '').toLowerCase() === 'true' && isVisible(ch);
+                });
+                if (safeTarget) {
+                    safeTarget.click();
+                    retried = true;
+                }
+            }
+            if (retried) {
+                await waitMs(80);
+            }
+        }
+    }
+
+    const finalBtn = findAcceptButton(modal);
+    const excerpt = chosen.txt.slice(0, 120);
+    if (!finalBtn) {
+        return { found: true, accepted: false, disabled: false, button: '', label: '', scrolled, checked, excerpt };
+    }
+    if (finalBtn.disabled) {
+        return { found: true, accepted: false, disabled: true, button: finalBtn.text, label: finalBtn.label, scrolled, checked, excerpt };
+    }
+    const br = finalBtn.el.getBoundingClientRect();
+    finalBtn.el.click();
+    return {
+        found: true,
+        accepted: true,
+        disabled: false,
+        button: finalBtn.text,
+        label: finalBtn.label,
+        scrolled,
+        checked,
+        x: br.left + br.width / 2,
+        y: br.top + br.height / 2,
+        excerpt,
+    };
+}"""
+
 
 def _normalize_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "")).strip()
@@ -713,6 +1107,7 @@ class HypergryphCloudManager:
         self._last_inspect_meta: dict[str, Any] = {}
         self._last_snapshot_saved_at: float = 0.0
         self._last_snapshot_tag: str = ""
+        self._last_disabled_agreement_log_at: float = 0.0
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -1070,12 +1465,24 @@ class HypergryphCloudManager:
                 const r = el.getBoundingClientRect();
                 return r.width >= 10 && r.height >= 10;
             };
+            const isDisabled = (el) => {
+                let cur = el;
+                for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement) {
+                    if (cur.disabled === true) return true;
+                    if (cur.hasAttribute && cur.hasAttribute('disabled')) return true;
+                    const aria = cur.getAttribute ? String(cur.getAttribute('aria-disabled') || '').toLowerCase() : '';
+                    if (aria === 'true') return true;
+                    const cls = String(cur.className || '').toLowerCase();
+                    if (/(^|[\\s_-])disabled($|[\\s_-])/.test(cls) || cls.includes('is-disabled') || cls.includes('btn-disabled')) return true;
+                }
+                return false;
+            };
             const nodes = Array.from(document.querySelectorAll('button, [role="button"], a, div, span'));
             for (const want of labels) {
                 let best = null;
                 let bestLen = 1e9;
                 for (const el of nodes) {
-                    if (!isVisible(el)) continue;
+                    if (!isVisible(el) || isDisabled(el)) continue;
                     const txt = norm(el.innerText || el.textContent);
                     if (!txt || !txt.includes(want)) continue;
                     if (txt.length > want.length + 18) continue;
@@ -1099,8 +1506,93 @@ class HypergryphCloudManager:
                 return res
         return {"clicked": False, "label": ""}
 
+    def _accept_agreement_modal(self) -> dict[str, Any]:
+        """Detect and accept a standalone agreement / privacy policy modal across frames.
+
+        Strictly scoped to visible modal/dialog containers that do not contain an active
+        phone/password/QR login widget, scrolling terms containers and checking modal-scoped
+        checkboxes before clicking an enabled primary accept button.
+        """
+        empty: dict[str, Any] = {
+            "found": False,
+            "accepted": False,
+            "disabled": False,
+            "button": "",
+            "label": "",
+            "scrolled": False,
+            "checked": False,
+            "excerpt": "",
+            "frame_url": "",
+        }
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return empty
+        payload = {
+            "keywords": list(AGREEMENT_MODAL_KEYWORDS),
+            "accept_labels": list(AGREEMENT_ACCEPT_BUTTON_LABELS),
+            "reject_labels": list(AGREEMENT_REJECT_BUTTON_LABELS),
+        }
+        try:
+            frames = cap.evaluate_all_frames(_ACCEPT_AGREEMENT_MODAL_JS, payload)
+        except Exception as e:
+            logger.debug("Agreement modal inspection failed: %s", e)
+            return empty
+
+        disabled_hit: dict[str, Any] | None = None
+        for item in frames or []:
+            if not isinstance(item, dict):
+                continue
+            res = item.get("result")
+            if not isinstance(res, dict):
+                continue
+            if res.get("accepted") is True:
+                out = {
+                    **empty,
+                    **res,
+                    "found": True,
+                    "accepted": True,
+                    "disabled": False,
+                    "frame_url": str(item.get("url") or ""),
+                }
+                logger.info(
+                    "Accepted agreement modal button=%r (scrolled=%s, checked=%s, excerpt=%r)",
+                    out.get("button") or out.get("label"),
+                    bool(out.get("scrolled")),
+                    bool(out.get("checked")),
+                    str(out.get("excerpt") or "")[:80],
+                )
+                return out
+            if res.get("found") is True and res.get("disabled") is True and disabled_hit is None:
+                disabled_hit = {
+                    **empty,
+                    **res,
+                    "found": True,
+                    "accepted": False,
+                    "disabled": True,
+                    "frame_url": str(item.get("url") or ""),
+                }
+
+        if disabled_hit is not None:
+            now = time.monotonic()
+            if (now - self._last_disabled_agreement_log_at) >= 10.0:
+                self._last_disabled_agreement_log_at = now
+                logger.warning(
+                    "Agreement modal detected but confirm button %r remains disabled (scrolled=%s, checked=%s, excerpt=%r)",
+                    disabled_hit.get("button") or disabled_hit.get("label"),
+                    bool(disabled_hit.get("scrolled")),
+                    bool(disabled_hit.get("checked")),
+                    str(disabled_hit.get("excerpt") or "")[:80],
+                )
+            return disabled_hit
+        return empty
+
     def _dismiss_transient_modals(self) -> bool:
-        """Handle connection timeout / failed start / resume-queue modals."""
+        """Handle agreement modals, connection timeout / failed start / resume-queue modals."""
+        agree = self._accept_agreement_modal()
+        if agree.get("accepted"):
+            return True
+        if agree.get("found") and agree.get("disabled"):
+            return True
         snap = self._collect_page_snapshot()
         text = snap.get("combined_text", "")
         if "有正在进行中的排队" in text:
@@ -1174,8 +1666,21 @@ class HypergryphCloudManager:
                 )
 
             if state == "need_login":
+                agree = self._accept_agreement_modal()
+                if agree.get("accepted"):
+                    need_login_since = None
+                    time.sleep(min(0.5, max(0.05, float(poll_interval))))
+                    continue
                 with self._lock:
                     meta = dict(self._last_inspect_meta)
+                if agree.get("found") and agree.get("disabled"):
+                    now = time.monotonic()
+                    if need_login_since is None:
+                        need_login_since = now
+                    eff_wait = min(15.0, max(0.5, (deadline - start_time) * 0.5))
+                    if (now - need_login_since) < eff_wait:
+                        time.sleep(min(0.5, max(0.05, float(poll_interval))))
+                        continue
                 hard_unauth = (
                     seen_logged_in
                     or bool(meta.get("session_expired"))
@@ -1518,6 +2023,11 @@ class HypergryphCloudManager:
             }
 
         cur_state = self.inspect_state()
+        if not cur_state.get("logged_in") and cur_state.get("state") not in ("in_game", "in_queue", "maintenance"):
+            agree = self._accept_agreement_modal()
+            if agree.get("accepted"):
+                time.sleep(0.6)
+                cur_state = self.inspect_state()
         if cur_state.get("logged_in"):
             self._persist_confirmed_login(cap, save_snapshot=True)
             self._last_login_stage = "logged_in"
@@ -1670,23 +2180,37 @@ class HypergryphCloudManager:
     # ── Stepwise Phone / SMS / Password / Captcha Login (aligned with OK-WW API) ──
 
     def login_status(self) -> dict[str, Any]:
-        st = self.inspect_state()
         cap = self._capture()
         connected = bool(cap is not None and cap.connected())
-        captcha_box = self._find_visible_box(CAPTCHA_SELECTORS) if connected else None
-        qr_box = self._find_qrcode_element() if connected else None
-        dialog_vis = self._has_login_dialog_visible() if connected else False
-        phone_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS) if connected else {"found": False}
-        auth = cap.get_auth_signals() if connected else {}
 
-        raw_state = st.get("state")
-        has_active_login_ui = bool(captcha_box or qr_box or dialog_vis or phone_vis.get("found"))
-        if raw_state in ("in_queue", "in_game"):
-            logged_in = True
-        elif raw_state == "logged_in_lobby":
-            logged_in = not has_active_login_ui
-        else:
-            logged_in = False
+        def _evaluate() -> tuple[dict[str, Any], Any, Any, bool, dict[str, Any], dict[str, Any], str | None, bool]:
+            st_cur = self.inspect_state()
+            c_box = self._find_visible_box(CAPTCHA_SELECTORS) if connected else None
+            q_box = self._find_qrcode_element() if connected else None
+            d_vis = self._has_login_dialog_visible() if connected else False
+            p_vis = cap.has_visible_selector_in_frames(PHONE_INPUT_SELECTORS) if connected else {"found": False}
+            auth_cur = cap.get_auth_signals() if connected else {}
+            r_state = st_cur.get("state")
+            has_ui = bool(c_box or q_box or d_vis or p_vis.get("found"))
+            if r_state in ("in_queue", "in_game"):
+                is_in = True
+            elif r_state == "logged_in_lobby":
+                is_in = not has_ui
+            else:
+                is_in = False
+            return st_cur, c_box, q_box, d_vis, p_vis, auth_cur, r_state, is_in
+
+        st, captcha_box, qr_box, dialog_vis, phone_vis, auth, raw_state, logged_in = _evaluate()
+        agreement_accepted = False
+        agreement_pending = False
+        if connected and raw_state not in ("in_game", "in_queue", "maintenance") and not captcha_box:
+            agree = self._accept_agreement_modal()
+            if agree.get("accepted"):
+                agreement_accepted = True
+                time.sleep(0.6)
+                st, captcha_box, qr_box, dialog_vis, phone_vis, auth, raw_state, logged_in = _evaluate()
+            elif agree.get("found") and agree.get("disabled"):
+                agreement_pending = True
 
         eff_state = raw_state if (logged_in or raw_state != "logged_in_lobby") else "need_login"
         if logged_in and connected:
@@ -1714,6 +2238,8 @@ class HypergryphCloudManager:
             "login_dialog_visible": bool(dialog_vis or phone_vis.get("found") or qr_box),
             "qrcode_available": bool(qr_box),
             "captcha_required": bool(captcha_box),
+            "agreement_accepted": agreement_accepted,
+            "agreement_pending": agreement_pending,
             "captcha": {"active": bool(captcha_box), "box": captcha_box, "hint": "请完成人机滑块/点选验证" if captcha_box else ""},
             "sms_countdown": 0,
             "error_message": self._last_login_error,
@@ -1722,9 +2248,13 @@ class HypergryphCloudManager:
                 "已登录"
                 if logged_in
                 else (
-                    "扫码成功，请在手机上确认登录"
-                    if stage == "qrcode_scanned"
-                    else (st.get("detail") or "未登录")
+                    "检测到协议弹窗，等待同意按钮可用"
+                    if agreement_pending
+                    else (
+                        "扫码成功，请在手机上确认登录"
+                        if stage == "qrcode_scanned"
+                        else (st.get("detail") or "未登录")
+                    )
                 )
             ),
         }
@@ -1954,6 +2484,8 @@ class HypergryphCloudManager:
                 return {**st, "ok": True, "logged_in": True, "message": "《云·终末地》登录成功"}
             if st.get("captcha_required"):
                 return {**st, "ok": False, "logged_in": False, "message": "需要完成人机验证"}
+            if st.get("agreement_accepted"):
+                continue
             time.sleep(max(0.2, float(poll_interval)))
 
         st = self.login_status()

@@ -2661,3 +2661,846 @@ def test_ensure_ok_initialized_resets_exit_event_and_cleans_communicate_across_c
         assert communicate.window._subscribers == []
 
 
+def test_post_qr_agreement_modal_accepted_and_persists_login(tmp_path: Path):
+    """Regression: after scanning QR code, a Hypergryph agreement/privacy modal must be
+    automatically accepted inside login_status() so login transitions to logged_in=True
+    and persists session cookies instead of stalling indefinitely.
+    """
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    cap.account_tag = "acc_qr_agree"
+    cap.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap.text = "鹰角网络用户协议与隐私政策更新 请阅读并同意协议 同意并继续 不同意"
+    agreement_open = True
+    agreement_disabled = True
+    promote_hits = 0
+
+    def _promote() -> int:
+        nonlocal promote_hits
+        promote_hits += 1
+        return 2
+
+    cap.promote_session_cookies = _promote  # type: ignore[attr-defined]
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval(script: str, arg: Any = None):
+        nonlocal agreement_open
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            if agreement_open and agreement_disabled:
+                return [{
+                    "url": cap.url,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": {
+                        "found": True,
+                        "accepted": False,
+                        "disabled": True,
+                        "button": "同意并继续(3s)",
+                        "label": "同意并继续",
+                        "scrolled": True,
+                        "checked": True,
+                        "excerpt": "鹰角网络用户协议与隐私政策更新",
+                    },
+                }]
+            if agreement_open:
+                agreement_open = False
+                cap.auth = {
+                    "has_token": True,
+                    "has_sdk_token": True,
+                    "cuid": "",
+                    "cookie_keys": ["ACCOUNT"],
+                    "storage_keys": ["cloud-game-web:user:isLogin"],
+                }
+                cap.text = "首页 通行证UID：778899 免费时长 300分钟 退出登录 开始游戏"
+                return [{
+                    "url": cap.url,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": {
+                        "found": True,
+                        "accepted": True,
+                        "disabled": False,
+                        "button": "同意并继续",
+                        "label": "同意并继续",
+                        "scrolled": True,
+                        "checked": True,
+                        "excerpt": "鹰角网络用户协议与隐私政策更新",
+                    },
+                }]
+            return [{
+                "url": cap.url,
+                "is_main": True,
+                "offset": [0.0, 0.0],
+                "result": {"found": False, "accepted": False, "disabled": False, "button": "", "excerpt": ""},
+            }]
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # Poll 1: countdown still disabling confirm button -> pending, not logged in yet
+    st_pending = mgr.login_status()
+    assert st_pending["logged_in"] is False
+    assert st_pending["agreement_pending"] is True
+    assert st_pending["agreement_accepted"] is False
+    assert promote_hits == 0
+
+    # Poll 2: confirm button enabled -> accepted, re-inspected -> logged_in=True & persisted
+    agreement_disabled = False
+    st_done = mgr.login_status()
+    assert st_done["logged_in"] is True
+    assert st_done["state"] == "logged_in_lobby"
+    assert st_done["agreement_accepted"] is True
+    assert promote_hits == 1
+    assert (tmp_path / "sessions" / "acc_qr_agree.json").is_file()
+
+
+def test_agreement_modal_js_scroll_checkbox_and_non_interference():
+    """Execute the real _ACCEPT_AGREEMENT_MODAL_JS in Node against a DOM harness to verify:
+    1. Scroll-to-bottom + checkbox ticking unlocks disabled '同意并继续' while ignoring '不同意'.
+    2. Normal unscanned QR login card & phone login form are NEVER clicked or misclassified.
+    3. Normal lobby text containing '协议点' is NEVER treated as an agreement modal.
+    4. Agreement modal overlaying a mounted QR container still selects & accepts the modal.
+    5. Disabled countdown button ('同意(3s)') reports disabled=True without clicking.
+    """
+    import shutil
+    import subprocess
+    from plugins.headless_cloud.hypergryph_cloud import (
+        AGREEMENT_ACCEPT_BUTTON_LABELS,
+        AGREEMENT_MODAL_KEYWORDS,
+        AGREEMENT_REJECT_BUTTON_LABELS,
+        _ACCEPT_AGREEMENT_MODAL_JS,
+    )
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to validate _ACCEPT_AGREEMENT_MODAL_JS"
+
+    harness = r"""
+const fs = require('fs');
+const scriptSrc = process.env.AGREE_JS;
+const cfg = JSON.parse(process.env.AGREE_CFG);
+const runFn = eval('(' + scriptSrc + ')');
+
+class MockElement {
+    constructor(tag, opts = {}) {
+        this.tagName = tag.toUpperCase();
+        this.id = opts.id || '';
+        this.className = opts.className || '';
+        this.type = opts.type || '';
+        this.placeholder = opts.placeholder || '';
+        this.alt = opts.alt || '';
+        this.value = opts.value || '';
+        this.attrs = Object.assign({}, opts.attrs || {});
+        this.style = Object.assign({ display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto' }, opts.style || {});
+        this.rect = Object.assign({ left: 0, top: 0, width: 100, height: 40 }, opts.rect || {});
+        this.scrollHeight = opts.scrollHeight || this.rect.height;
+        this.clientHeight = opts.clientHeight || this.rect.height;
+        this.scrollTop = opts.scrollTop || 0;
+        this.disabled = Boolean(opts.disabled);
+        this.checked = Boolean(opts.checked);
+        this.complete = opts.complete !== undefined ? opts.complete : true;
+        this.naturalWidth = opts.naturalWidth || 0;
+        this.naturalHeight = opts.naturalHeight || 0;
+        this._ownText = opts.text || '';
+        this.children = [];
+        this.parentElement = null;
+        this.clicked = 0;
+        this.scrolledEvents = 0;
+        this.onClick = opts.onClick || null;
+        this.onScroll = opts.onScroll || null;
+    }
+    appendChild(child) {
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+    }
+    get innerText() {
+        if (this.style.display === 'none' || this.style.visibility === 'hidden') return '';
+        const parts = [];
+        if (this._ownText) parts.push(this._ownText);
+        for (const c of this.children) {
+            const t = c.innerText;
+            if (t) parts.push(t);
+        }
+        return parts.join(' ');
+    }
+    get textContent() { return this.innerText; }
+    getAttribute(name) { return this.attrs[name] !== undefined ? this.attrs[name] : null; }
+    hasAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attrs, name); }
+    getBoundingClientRect() { return this.rect; }
+    contains(other) {
+        let cur = other;
+        while (cur) {
+            if (cur === this) return true;
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+    closest(sel) {
+        let cur = this;
+        const parts = String(sel || '').split(',').map((s) => s.trim().toLowerCase());
+        while (cur) {
+            for (const p of parts) {
+                if (p === 'a' && cur.tagName === 'A') return cur;
+                if (p === 'button' && cur.tagName === 'BUTTON') return cur;
+                if (p === 'label' && cur.tagName === 'LABEL') return cur;
+                if (p === '[role="checkbox"]' && String(cur.attrs.role || '').toLowerCase() === 'checkbox') return cur;
+                if (p === '[class*="checkbox"]' && String(cur.className || '').toLowerCase().includes('checkbox')) return cur;
+            }
+            cur = cur.parentElement;
+        }
+        return null;
+    }
+    querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+            for (const c of n.children) {
+                if (sel === '*') out.push(c);
+                walk(c);
+            }
+        };
+        walk(this);
+        return out;
+    }
+    click() {
+        this.clicked += 1;
+        if (this.tagName === 'INPUT' && this.type === 'checkbox') {
+            this.checked = !this.checked;
+        }
+        if (this.onClick) this.onClick(this);
+    }
+    dispatchEvent(ev) {
+        if (ev && ev.type === 'scroll') {
+            this.scrolledEvents += 1;
+            if (this.onScroll) this.onScroll(this);
+        }
+    }
+}
+
+async function runScenario(buildDom) {
+    const body = new MockElement('body', { rect: { width: 1920, height: 1080 } });
+    const ctx = buildDom(body);
+    global.window = {
+        self: {},
+        getComputedStyle: (el) => el.style,
+    };
+    global.window.top = global.window.self;
+    global.Event = class Event { constructor(type) { this.type = type; } };
+    global.document = {
+        body,
+        documentElement: new MockElement('html'),
+        querySelectorAll: (sel) => body.querySelectorAll(sel),
+    };
+    const res = await runFn(cfg);
+    return { res, ctx };
+}
+
+(async () => {
+// Case 1: Scroll + checkbox enables '同意并继续'; '不同意' must NOT be clicked
+const c1 = await runScenario((body) => {
+    const modal = body.appendChild(new MockElement('div', {
+        className: 'hg-agreement-modal',
+        attrs: { role: 'dialog', 'aria-modal': 'true' },
+        style: { position: 'fixed', zIndex: '1000' },
+        rect: { left: 600, top: 200, width: 520, height: 480 },
+        text: '协议更新提示 请阅读《鹰角网络用户协议》和《鹰角网络隐私政策》',
+    }));
+    let scrolledDone = false;
+    let checkedDone = false;
+    const agreeBtn = new MockElement('button', {
+        text: '同意并继续',
+        disabled: true,
+        rect: { left: 900, top: 610, width: 140, height: 40 },
+    });
+    const updateBtn = () => { agreeBtn.disabled = !(scrolledDone && checkedDone); };
+    const scrollBox = modal.appendChild(new MockElement('div', {
+        className: 'terms-scroll',
+        rect: { left: 620, top: 260, width: 480, height: 220 },
+        clientHeight: 220,
+        scrollHeight: 900,
+        text: '完整用户协议正文内容...',
+        onScroll: (el) => { if (el.scrollTop >= 900) { scrolledDone = true; updateBtn(); } },
+    }));
+    const cb = modal.appendChild(new MockElement('input', {
+        type: 'checkbox',
+        rect: { left: 620, top: 520, width: 16, height: 16 },
+        onClick: (el) => { checkedDone = el.checked; updateBtn(); },
+    }));
+    const link = modal.appendChild(new MockElement('a', {
+        text: '《用户协议》',
+        attrs: { href: 'https://user.hypergryph.com/protocol' },
+        rect: { left: 645, top: 520, width: 90, height: 20 },
+    }));
+    const disagreeBtn = modal.appendChild(new MockElement('button', {
+        text: '不同意',
+        rect: { left: 720, top: 610, width: 120, height: 40 },
+    }));
+    modal.appendChild(agreeBtn);
+    return { scrollBox, cb, link, disagreeBtn, agreeBtn };
+});
+
+// Case 2: Unscanned QR login modal -> MUST NOT click anything
+const c2 = await runScenario((body) => {
+    const qrModal = body.appendChild(new MockElement('div', {
+        className: 'scanLogin__abc modal',
+        style: { position: 'fixed', zIndex: '100' },
+        rect: { left: 700, top: 250, width: 420, height: 460 },
+        text: '扫码登录 支持 App：森空岛 鹰角网络用户协议 隐私政策',
+    }));
+    qrModal.appendChild(new MockElement('img', {
+        className: 'qrcodeImage__123',
+        rect: { left: 800, top: 340, width: 200, height: 200 },
+        naturalWidth: 200,
+        naturalHeight: 200,
+    }));
+    const linkBtn = qrModal.appendChild(new MockElement('a', {
+        text: '用户协议',
+        attrs: { href: 'https://user.hypergryph.com/protocol' },
+        rect: { left: 760, top: 650, width: 80, height: 20 },
+    }));
+    return { linkBtn };
+});
+
+// Case 3: Normal phone login modal -> MUST NOT click anything
+const c3 = await runScenario((body) => {
+    const phoneModal = body.appendChild(new MockElement('div', {
+        className: 'normalLogin__abc modal',
+        style: { position: 'fixed', zIndex: '100' },
+        rect: { left: 700, top: 250, width: 420, height: 460 },
+        text: '手机号登录 我已阅读并同意《鹰角网络用户协议》和《隐私政策》',
+    }));
+    phoneModal.appendChild(new MockElement('input', {
+        type: 'tel',
+        placeholder: '请输入手机号',
+        rect: { left: 740, top: 330, width: 320, height: 40 },
+    }));
+    const loginBtn = phoneModal.appendChild(new MockElement('button', {
+        text: '登录',
+        rect: { left: 740, top: 520, width: 320, height: 44 },
+    }));
+    return { loginBtn };
+});
+
+// Case 4: Normal lobby containing '协议点' -> MUST NOT trigger
+const c4 = await runScenario((body) => {
+    const panel = body.appendChild(new MockElement('div', {
+        className: 'lobby-overlay',
+        style: { position: 'fixed', zIndex: '20' },
+        rect: { left: 100, top: 100, width: 600, height: 400 },
+        text: '通行证UID 10001 免费时长 600分钟 协议点 0 开始游戏',
+    }));
+    const startBtn = panel.appendChild(new MockElement('button', {
+        text: '开始游戏',
+        rect: { left: 200, top: 300, width: 160, height: 48 },
+    }));
+    return { startBtn };
+});
+
+// Case 5: Agreement modal overlaying a mounted QR container -> selects inner agreement dialog & clicks '同意'
+const c5 = await runScenario((body) => {
+    const wrapper = body.appendChild(new MockElement('div', {
+        className: 'layer-root',
+        style: { position: 'fixed', zIndex: '100' },
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    const qrBack = wrapper.appendChild(new MockElement('div', {
+        className: 'scanLogin__bg',
+        rect: { left: 700, top: 250, width: 420, height: 460 },
+    }));
+    qrBack.appendChild(new MockElement('img', {
+        className: 'qrcodeImage__bg',
+        rect: { left: 800, top: 340, width: 200, height: 200 },
+        naturalWidth: 200,
+        naturalHeight: 200,
+    }));
+    const innerModal = wrapper.appendChild(new MockElement('div', {
+        className: 'agreement-popup',
+        attrs: { role: 'dialog' },
+        style: { position: 'fixed', zIndex: '999' },
+        rect: { left: 660, top: 300, width: 480, height: 320 },
+        text: '《云·终末地》云游戏服务协议 请同意后继续使用',
+    }));
+    const noBtn = innerModal.appendChild(new MockElement('button', { text: '不同意', rect: { left: 700, top: 550, width: 120, height: 40 } }));
+    const yesBtn = innerModal.appendChild(new MockElement('button', { text: '同意', rect: { left: 900, top: 550, width: 120, height: 40 } }));
+    return { noBtn, yesBtn };
+});
+
+// Case 6: Disabled countdown button ('同意(3s)') -> reports disabled=True without clicking
+const c6 = await runScenario((body) => {
+    const modal = body.appendChild(new MockElement('div', {
+        className: 'policy-dialog',
+        attrs: { role: 'dialog' },
+        style: { position: 'fixed', zIndex: '500' },
+        rect: { left: 660, top: 300, width: 480, height: 320 },
+        text: '隐私政策更新 请仔细阅读条款',
+    }));
+    const btn = modal.appendChild(new MockElement('button', {
+        text: '同意(3s)',
+        attrs: { 'aria-disabled': 'true' },
+        rect: { left: 860, top: 550, width: 140, height: 40 },
+    }));
+    return { btn };
+});
+
+// Case 7: EXACT production DOM from endfield.hypergryph.com/cloud ('游戏条款与政策' mode='first')
+// Hashed CSS-module classes (no 'modal'/'dialog' class, no role='dialog'), sr-only 1x1 checkbox inside
+// <label> with <span class="w5IEfQ">我已阅读并同意</span> + <button> policy links, async React 18 commit,
+// and <button data-checked="false">同意</button> overlying a blurred mounted QR login modal.
+const c7 = await runScenario((body) => {
+    const root = body.appendChild(new MockElement('div', {
+        id: 'root',
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    const bgLogin = root.appendChild(new MockElement('div', {
+        className: 'scanLogin__bg',
+        style: { position: 'fixed', zIndex: '100' },
+        rect: { left: 700, top: 250, width: 420, height: 460 },
+        text: '扫码登录',
+    }));
+    bgLogin.appendChild(new MockElement('img', {
+        className: 'qrcodeImage__bg',
+        rect: { left: 800, top: 340, width: 200, height: 200 },
+        naturalWidth: 200,
+        naturalHeight: 200,
+    }));
+
+    const portal = root.appendChild(new MockElement('div', {
+        className: 'QcquUk',
+        style: { position: 'fixed', zIndex: '1010' },
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    portal.appendChild(new MockElement('div', {
+        className: 'GLvvAi',
+        style: { position: 'absolute', zIndex: '0' },
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    const contentWrap = portal.appendChild(new MockElement('div', {
+        className: 'Ee_gn7',
+        style: { position: 'absolute', zIndex: '1' },
+        rect: { left: 560, top: 340, width: 800, height: 360 },
+    }));
+    const dialog = contentWrap.appendChild(new MockElement('div', {
+        className: 'lp1q5O',
+        rect: { left: 560, top: 340, width: 800, height: 360 },
+    }));
+    const hdr = dialog.appendChild(new MockElement('header', { className: 'zDkEg8', rect: { left: 560, top: 340, width: 800, height: 80 } }));
+    hdr.appendChild(new MockElement('h2', { className: 'PyOT5J', text: '游戏条款与政策', rect: { left: 860, top: 360, width: 200, height: 36 } }));
+    const sec = dialog.appendChild(new MockElement('section', { className: 'LEVabP', rect: { left: 560, top: 420, width: 800, height: 280 } }));
+    const dbody = sec.appendChild(new MockElement('div', { className: 'bO4gky', rect: { left: 580, top: 440, width: 760, height: 240 } }));
+    const dsec = dbody.appendChild(new MockElement('div', { className: 'lKLWnV', rect: { left: 580, top: 440, width: 760, height: 140 } }));
+    dsec.appendChild(new MockElement('p', {
+        className: 'iAE7o1',
+        text: '为了保障您的个人权益，请您仔细阅读并同意以下协议',
+        rect: { left: 580, top: 440, width: 760, height: 32 },
+    }));
+
+    let reactChecked = false;
+    let reactAccepted = false;
+    let toastErrors = 0;
+
+    const labelRow = dsec.appendChild(new MockElement('label', {
+        className: 'CPWAid',
+        attrs: { 'data-checked': 'false' },
+        rect: { left: 580, top: 490, width: 760, height: 64 },
+    }));
+    const agreeBtn = new MockElement('button', {
+        className: 'agreeBtnHash',
+        text: '同意',
+        attrs: { 'data-variant': 'dark', 'data-size': 's44', 'data-checked': 'false' },
+        rect: { left: 970, top: 610, width: 350, height: 60 },
+        onClick: () => {
+            if (!reactChecked) {
+                toastErrors += 1;
+                return;
+            }
+            reactAccepted = true;
+        },
+    });
+    const srCheckbox = labelRow.appendChild(new MockElement('input', {
+        type: 'checkbox',
+        className: 'Zxn8v3',
+        style: { position: 'absolute', display: 'inline-block' },
+        rect: { left: 580, top: 490, width: 1, height: 1 },
+        onClick: (el) => {
+            // Simulate async React 18 commit updating data-checked & onClick state
+            const next = Boolean(el.checked);
+            setTimeout(() => {
+                reactChecked = next;
+                labelRow.attrs['data-checked'] = next ? 'true' : 'false';
+                agreeBtn.attrs['data-checked'] = next ? 'true' : 'false';
+            }, 15);
+        },
+    }));
+    labelRow.appendChild(new MockElement('span', {
+        className: 'nsyxHE',
+        attrs: { 'aria-hidden': 'true' },
+        rect: { left: 592, top: 500, width: 32, height: 32 },
+    }));
+    const cbTextWrap = labelRow.appendChild(new MockElement('span', {
+        className: 'lmFSyY',
+        rect: { left: 628, top: 500, width: 700, height: 48 },
+    }));
+    const prefixSpan = cbTextWrap.appendChild(new MockElement('span', {
+        className: 'w5IEfQ',
+        text: '我已阅读并同意',
+        rect: { left: 628, top: 500, width: 120, height: 24 },
+        onClick: () => {
+            // Clicking inside <label> would toggle the native checkbox back OFF!
+            srCheckbox.click();
+        },
+    }));
+    const policyLinks = [
+        '《云游戏使用许可》',
+        '《儿童个人信息保护政策》',
+        '《个人信息保护政策》',
+        '《第三方信息共享清单》',
+    ].map((lbl, idx) => cbTextWrap.appendChild(new MockElement('button', {
+        type: 'button',
+        className: 'pnHPnz',
+        text: lbl,
+        rect: { left: 750 + idx * 120, top: 500, width: 110, height: 24 },
+    })));
+
+    const footer = dbody.appendChild(new MockElement('footer', { className: 'OJSf84', rect: { left: 580, top: 610, width: 760, height: 60 } }));
+    const cancelBtn = footer.appendChild(new MockElement('button', {
+        className: 'cancelBtnHash',
+        text: '取消',
+        attrs: { 'data-variant': 'secondary', 'data-size': 's44' },
+        rect: { left: 580, top: 610, width: 350, height: 60 },
+    }));
+    footer.appendChild(agreeBtn);
+    return {
+        srCheckbox,
+        prefixSpan,
+        policyLinks,
+        cancelBtn,
+        agreeBtn,
+        getState: () => ({ reactChecked, reactAccepted, toastErrors }),
+    };
+});
+
+// Case 8: EXACT production DOM for mode='update' when only '《云游戏使用许可》' updated (no checkbox)
+const c8 = await runScenario((body) => {
+    const portal = body.appendChild(new MockElement('div', {
+        className: 'QcquUk',
+        style: { position: 'fixed', zIndex: '1010' },
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    const wrap = portal.appendChild(new MockElement('div', {
+        className: 'Ee_gn7',
+        style: { position: 'absolute', zIndex: '1' },
+        rect: { left: 560, top: 320, width: 800, height: 380 },
+    }));
+    const dialog = wrap.appendChild(new MockElement('div', {
+        className: 'lp1q5O',
+        rect: { left: 560, top: 320, width: 800, height: 380 },
+    }));
+    dialog.appendChild(new MockElement('h2', { className: 'PyOT5J', text: '游戏条款与政策', rect: { left: 860, top: 340, width: 200, height: 36 } }));
+    const p = dialog.appendChild(new MockElement('p', {
+        className: '_Ee5BR',
+        text: '部分协议内容有更新，您可通过了解本次更新内容。为保障您的个人权益，请您仔细阅读并同意以下协议。',
+        rect: { left: 580, top: 410, width: 760, height: 60 },
+    }));
+    const overviewBtn = p.appendChild(new MockElement('button', {
+        type: 'button',
+        className: 'uuaErg',
+        text: '《更新概要》',
+        rect: { left: 720, top: 410, width: 100, height: 24 },
+    }));
+    const itemBtn = dialog.appendChild(new MockElement('button', {
+        type: 'button',
+        className: 'B4DQ0C',
+        text: '《云游戏使用许可》',
+        rect: { left: 580, top: 490, width: 160, height: 24 },
+    }));
+    const cancelBtn = dialog.appendChild(new MockElement('button', {
+        text: '取消',
+        rect: { left: 580, top: 610, width: 350, height: 60 },
+    }));
+    const agreeBtn = dialog.appendChild(new MockElement('button', {
+        text: '同意',
+        rect: { left: 970, top: 610, width: 350, height: 60 },
+    }));
+    return { overviewBtn, itemBtn, cancelBtn, agreeBtn };
+});
+
+// Case 9: Checkbox click fails to flip data-checked="false" on 同意 button -> reports disabled=true without clicking
+const c9 = await runScenario((body) => {
+    const portal = body.appendChild(new MockElement('div', {
+        className: 'QcquUk',
+        style: { position: 'fixed', zIndex: '1010' },
+        rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    }));
+    const dialog = portal.appendChild(new MockElement('div', {
+        className: 'Ee_gn7',
+        style: { position: 'absolute', zIndex: '1' },
+        rect: { left: 560, top: 340, width: 800, height: 360 },
+        text: '游戏条款与政策 为了保障您的个人权益，请您仔细阅读并同意以下协议',
+    }));
+    const btn = dialog.appendChild(new MockElement('button', {
+        text: '同意',
+        attrs: { 'data-variant': 'dark', 'data-checked': 'false' },
+        rect: { left: 970, top: 610, width: 350, height: 60 },
+    }));
+    return { btn };
+});
+
+console.log(JSON.stringify({
+    c1: { res: c1.res, scrolled: c1.ctx.scrollBox.scrollTop, checked: c1.ctx.cb.checked, linkClicks: c1.ctx.link.clicked, disagreeClicks: c1.ctx.disagreeBtn.clicked, agreeClicks: c1.ctx.agreeBtn.clicked },
+    c2: { res: c2.res, linkClicks: c2.ctx.linkBtn.clicked },
+    c3: { res: c3.res, loginClicks: c3.ctx.loginBtn.clicked },
+    c4: { res: c4.res, startClicks: c4.ctx.startBtn.clicked },
+    c5: { res: c5.res, noClicks: c5.ctx.noBtn.clicked, yesClicks: c5.ctx.yesBtn.clicked },
+    c6: { res: c6.res, btnClicks: c6.ctx.btn.clicked },
+    c7: {
+        res: c7.res,
+        cbChecked: c7.ctx.srCheckbox.checked,
+        prefixClicks: c7.ctx.prefixSpan.clicked,
+        linkClicks: c7.ctx.policyLinks.reduce((s, el) => s + el.clicked, 0),
+        cancelClicks: c7.ctx.cancelBtn.clicked,
+        agreeClicks: c7.ctx.agreeBtn.clicked,
+        reactState: c7.ctx.getState(),
+    },
+    c8: {
+        res: c8.res,
+        overviewClicks: c8.ctx.overviewBtn.clicked,
+        itemClicks: c8.ctx.itemBtn.clicked,
+        cancelClicks: c8.ctx.cancelBtn.clicked,
+        agreeClicks: c8.ctx.agreeBtn.clicked,
+    },
+    c9: { res: c9.res, btnClicks: c9.ctx.btn.clicked },
+}));
+})();
+"""
+    proc = subprocess.run(
+        [node_bin, "-e", harness],
+        env={
+            "AGREE_JS": _ACCEPT_AGREEMENT_MODAL_JS,
+            "AGREE_CFG": json.dumps({
+                "keywords": list(AGREEMENT_MODAL_KEYWORDS),
+                "accept_labels": list(AGREEMENT_ACCEPT_BUTTON_LABELS),
+                "reject_labels": list(AGREEMENT_REJECT_BUTTON_LABELS),
+            }),
+        },
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    out = json.loads(proc.stdout)
+
+    assert out["c1"]["res"]["accepted"] is True
+    assert out["c1"]["res"]["button"] == "同意并继续"
+    assert out["c1"]["res"]["scrolled"] is True
+    assert out["c1"]["res"]["checked"] is True
+    assert out["c1"]["scrolled"] == 900
+    assert out["c1"]["checked"] is True
+    assert out["c1"]["linkClicks"] == 0
+    assert out["c1"]["disagreeClicks"] == 0
+    assert out["c1"]["agreeClicks"] == 1
+
+    assert out["c2"]["res"]["found"] is False and out["c2"]["res"]["accepted"] is False
+    assert out["c2"]["linkClicks"] == 0
+
+    assert out["c3"]["res"]["found"] is False and out["c3"]["res"]["accepted"] is False
+    assert out["c3"]["loginClicks"] == 0
+
+    assert out["c4"]["res"]["found"] is False and out["c4"]["res"]["accepted"] is False
+    assert out["c4"]["startClicks"] == 0
+
+    assert out["c5"]["res"]["accepted"] is True
+    assert out["c5"]["res"]["button"] == "同意"
+    assert out["c5"]["noClicks"] == 0
+    assert out["c5"]["yesClicks"] == 1
+
+    assert out["c6"]["res"]["found"] is True
+    assert out["c6"]["res"]["accepted"] is False
+    assert out["c6"]["res"]["disabled"] is True
+    assert out["c6"]["btnClicks"] == 0
+
+    # Case 7: Real Hypergryph '游戏条款与政策' first-time modal
+    assert out["c7"]["res"]["accepted"] is True
+    assert out["c7"]["res"]["button"] == "同意"
+    assert out["c7"]["res"]["checked"] is True
+    assert out["c7"]["cbChecked"] is True
+    assert out["c7"]["prefixClicks"] == 0
+    assert out["c7"]["linkClicks"] == 0
+    assert out["c7"]["cancelClicks"] == 0
+    assert out["c7"]["agreeClicks"] == 1
+    assert out["c7"]["reactState"]["reactChecked"] is True
+    assert out["c7"]["reactState"]["reactAccepted"] is True
+    assert out["c7"]["reactState"]["toastErrors"] == 0
+
+    # Case 8: Real Hypergryph '游戏条款与政策' update modal (only 《云游戏使用许可》 updated)
+    assert out["c8"]["res"]["accepted"] is True
+    assert out["c8"]["res"]["button"] == "同意"
+    assert out["c8"]["overviewClicks"] == 0
+    assert out["c8"]["itemClicks"] == 0
+    assert out["c8"]["cancelClicks"] == 0
+    assert out["c8"]["agreeClicks"] == 1
+
+    # Case 9: data-checked="false" on 同意 button remains disabled without clicking
+    assert out["c9"]["res"]["found"] is True
+    assert out["c9"]["res"]["accepted"] is False
+    assert out["c9"]["res"]["disabled"] is True
+    assert out["c9"]["btnClicks"] == 0
+
+
+def test_enter_game_handles_pre_lobby_and_lobby_overlay_agreement_modals(tmp_path: Path):
+    """Regression: enter_game() must accept agreement popups both BEFORE the need_login
+    error gate (e.g. policy update on existing session) and when overlaying the lobby
+    (preventing infinite click-through on '开始游戏').
+    """
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+
+    # Scenario A: Pre-lobby agreement popup causing initial need_login -> accepted -> enters game
+    cap1 = _FakeCapture()
+    cap1.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap1.text = "首页 下载游戏 开始游戏 用户协议更新提示 请阅读并同意 同意并继续"
+    pre_modal_open = True
+    orig_eval1 = cap1.evaluate_all_frames
+
+    def _eval1(script: str, arg: Any = None):
+        nonlocal pre_modal_open
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            if pre_modal_open:
+                pre_modal_open = False
+                cap1.auth = {
+                    "has_token": True,
+                    "has_sdk_token": True,
+                    "cuid": "",
+                    "cookie_keys": ["ACCOUNT"],
+                    "storage_keys": ["cloud-game-web:user:isLogin"],
+                }
+                cap1.text = "首页 通行证UID：556677 免费时长 200分钟 退出登录 开始游戏"
+                return [{
+                    "url": cap1.url,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": {"found": True, "accepted": True, "disabled": False, "button": "同意并继续", "excerpt": "用户协议更新提示"},
+                }]
+            return [{"url": cap1.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False, "disabled": False}}]
+        if isinstance(arg, list) and "开始游戏" in arg:
+            cap1.has_stream = True
+            return [{"url": cap1.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        return orig_eval1(script, arg)
+
+    cap1.evaluate_all_frames = _eval1  # type: ignore[method-assign]
+    mgr1 = HypergryphCloudManager(
+        capture_getter=lambda: cap1,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs1",
+        sessions_dir=tmp_path / "sessions1",
+    )
+    res1 = mgr1.enter_game(timeout=5.0, poll_interval=0.05, login_hydration_grace=0.0)
+    assert res1["ok"] is True
+    assert res1["state"] == "in_game"
+    assert pre_modal_open is False
+
+    # Scenario B: Lobby-overlay agreement modal -> dismissed BEFORE clicking '开始游戏'
+    cap2 = _FakeCapture()
+    cap2.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap2.text = "首页 通行证UID：556677 免费时长 200分钟 退出登录 开始游戏 云游戏服务协议 同意"
+    lobby_modal_open = True
+    events: list[str] = []
+    orig_eval2 = cap2.evaluate_all_frames
+
+    def _eval2(script: str, arg: Any = None):
+        nonlocal lobby_modal_open
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            if lobby_modal_open:
+                lobby_modal_open = False
+                events.append("accept_agreement")
+                cap2.text = "首页 通行证UID：556677 免费时长 200分钟 退出登录 开始游戏"
+                return [{
+                    "url": cap2.url,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": {"found": True, "accepted": True, "disabled": False, "button": "同意", "excerpt": "云游戏服务协议"},
+                }]
+            return [{"url": cap2.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False, "disabled": False}}]
+        if isinstance(arg, list) and "开始游戏" in arg:
+            events.append("click_start")
+            cap2.has_stream = True
+            return [{"url": cap2.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        return orig_eval2(script, arg)
+
+    cap2.evaluate_all_frames = _eval2  # type: ignore[method-assign]
+    mgr2 = HypergryphCloudManager(
+        capture_getter=lambda: cap2,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs2",
+        sessions_dir=tmp_path / "sessions2",
+    )
+    res2 = mgr2.enter_game(timeout=5.0, poll_interval=0.05)
+    assert res2["ok"] is True
+    assert res2["state"] == "in_game"
+    assert events == ["accept_agreement", "click_start"]
+
+
+def test_login_get_qrcode_accepts_blocking_agreement_modal(tmp_path: Path):
+    """Regression: if user clicks QR start/refresh while blocked on '游戏条款与政策',
+    login_get_qrcode() accepts the agreement modal and reports logged_in=True.
+    """
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    cap.auth = {"has_token": True, "has_sdk_token": False, "cuid": "", "cookie_keys": ["ACCOUNT"], "storage_keys": []}
+    cap.text = "游戏条款与政策 为了保障您的个人权益，请您仔细阅读并同意以下协议 我已阅读并同意 《云游戏使用许可》 取消 同意"
+    modal_open = True
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval(script: str, arg: Any = None):
+        nonlocal modal_open
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            if modal_open:
+                modal_open = False
+                cap.auth = {
+                    "has_token": True,
+                    "has_sdk_token": True,
+                    "cuid": "",
+                    "cookie_keys": ["ACCOUNT"],
+                    "storage_keys": ["cloud-game-web:user:isLogin"],
+                }
+                cap.text = "首页 通行证UID：998877 免费时长 600分钟 退出登录 开始游戏"
+                return [{
+                    "url": cap.url,
+                    "is_main": True,
+                    "offset": [0.0, 0.0],
+                    "result": {
+                        "found": True,
+                        "accepted": True,
+                        "disabled": False,
+                        "button": "同意",
+                        "label": "同意",
+                        "checked": True,
+                        "excerpt": "游戏条款与政策",
+                    },
+                }]
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False}}]
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    res = mgr.login_get_qrcode(timeout=2.0)
+    assert res["logged_in"] is True
+    assert res["stage"] == "logged_in"
+    assert modal_open is False
+
+
+
