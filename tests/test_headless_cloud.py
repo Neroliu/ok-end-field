@@ -3503,4 +3503,132 @@ def test_login_get_qrcode_accepts_blocking_agreement_modal(tmp_path: Path):
     assert modal_open is False
 
 
+def test_persisted_sdk_token_on_unhydrated_landing_waits_before_clicking_start(tmp_path: Path):
+    """Regression: after QR login on :9223, localStorage['cloud-game-web:user']={'isLogin':'true'}
+    (`has_sdk_token=True`) is already persisted on disk when :9222 reloads endfield.hypergryph.com/cloud,
+    BEFORE React finishes async checkLogin() hydration (`f.XM` is still null and DOM renders
+    '下载游戏' + '开始游戏').
+
+    1. inspect_state() must return 'need_login' (NOT 'logged_in_lobby') and login_status() must return
+       logged_in=False while unhydrated (and transitional non-landing text must stay 'loading').
+    2. enter_game() must NOT click '开始游戏' prematurely (which would invoke User.UI.login() and
+       trigger false CloudLoginRequiredError), must wait through hydration grace until '通行证UID'
+       renders (committed_lobby_auth=True), and then click '开始游戏' and enter game cleanly.
+    3. If has_sdk_token=True is stale and the page subsequently shows '登录信息已失效，请重新登录' or
+       opens a login dialog, enter_game() must still fail fast with CloudLoginRequiredError.
+    """
+    import time
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+
+    # 1 & 2. Persisted has_sdk_token=True on unhydrated landing page -> waits -> hydrates -> enters game
+    cap = _FakeCapture()
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap.text = "首页 更多 下载游戏 开始游戏 用户中心"
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    st_unhydrated = mgr.inspect_state()
+    assert st_unhydrated["state"] == "need_login"
+    assert st_unhydrated["logged_in"] is False
+    ls_unhydrated = mgr.login_status()
+    assert ls_unhydrated["logged_in"] is False
+    assert ls_unhydrated["state"] == "need_login"
+
+    # Transitional non-landing shell with persisted has_sdk_token=True must stay 'loading', never 'logged_in_lobby'
+    cap.text = "《云·终末地》 加载中..."
+    st_loading = mgr.inspect_state()
+    assert st_loading["state"] == "loading"
+    assert st_loading["logged_in"] is False
+
+    # Restore unhydrated landing page and simulate async checkLogin() completing on poll 3
+    cap.text = "首页 更多 下载游戏 开始游戏 用户中心"
+    polls = 0
+    start_clicks: list[tuple[int, str]] = []
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval_hydrating(script: str, arg: Any = None):
+        nonlocal polls
+        if isinstance(arg, list) and "开始游戏" in arg:
+            start_clicks.append((polls, cap.text))
+            # Mirror real index.js yi.P: clicking '开始游戏' before '通行证UID' renders pops login modal!
+            if "通行证UID" not in cap.text:
+                cap.qr_present = True
+                cap.text = "首页 下载游戏 开始游戏 扫码登录 请使用鹰角通行证扫码"
+                return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+            cap.has_stream = True
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        if "document.body.innerText" in script:
+            polls += 1
+            if polls >= 3:
+                cap.text = "首页 通行证UID：10008888 未开通畅玩卡 免费时长 600分钟 协议点 0个 开始游戏"
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval_hydrating  # type: ignore[method-assign]
+    res = mgr.enter_game(timeout=5.0, poll_interval=0.05, login_hydration_grace=2.0)
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    assert polls >= 3
+    assert len(start_clicks) == 1
+    assert "通行证UID" in start_clicks[0][1]
+
+    # 3a. Stale has_sdk_token=True where checkLogin() pops '登录信息已失效，请重新登录' fails fast
+    cap_exp = _FakeCapture()
+    cap_exp.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap_exp.text = "首页 下载游戏 开始游戏 登录信息已失效，请重新登录"
+    mgr_exp = HypergryphCloudManager(
+        capture_getter=lambda: cap_exp,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs_exp",
+        sessions_dir=tmp_path / "sessions_exp",
+    )
+    t0 = time.monotonic()
+    try:
+        mgr_exp.enter_game(timeout=10.0, poll_interval=0.05, login_hydration_grace=5.0)
+        raise AssertionError("Expected immediate CloudLoginRequiredError on session_expired with stale has_sdk_token")
+    except CloudLoginRequiredError:
+        assert (time.monotonic() - t0) < 1.0
+
+    # 3b. Stale has_sdk_token=True where checkLogin() opens login modal fails fast
+    cap_dlg = _FakeCapture()
+    cap_dlg.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    cap_dlg.text = "首页 下载游戏 开始游戏"
+    cap_dlg.qr_present = True
+    mgr_dlg = HypergryphCloudManager(
+        capture_getter=lambda: cap_dlg,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs_dlg",
+        sessions_dir=tmp_path / "sessions_dlg",
+    )
+    t1 = time.monotonic()
+    try:
+        mgr_dlg.enter_game(timeout=10.0, poll_interval=0.05, login_hydration_grace=5.0)
+        raise AssertionError("Expected immediate CloudLoginRequiredError on login_dialog_visible with stale has_sdk_token")
+    except CloudLoginRequiredError:
+        assert (time.monotonic() - t1) < 1.0
+
+
+
 

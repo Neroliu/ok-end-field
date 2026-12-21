@@ -1388,15 +1388,17 @@ class HypergryphCloudManager:
         login_dialog_visible = self._has_login_dialog_visible() or (self._find_qrcode_element() is not None)
         committed_lobby_auth = strong_lobby_auth_hit or (lobby_auth_hit and has_token)
 
-        # On endfield.hypergryph.com/cloud, the unauthenticated landing page renders "下载游戏" + "开始游戏"
-        # (and "用户中心") without any authenticated lobby info ("通行证UID"/"免费时长"/"付费时长"/"畅玩卡"/"退出登录").
+        # On endfield.hypergryph.com/cloud, the unauthenticated/unhydrated landing page renders
+        # "下载游戏" + "开始游戏" (and "用户中心") while in-memory auth atom `XM` is still null —
+        # even when localStorage["cloud-game-web:user"].isLogin === "true" (`has_sdk_token=True`)
+        # is already persisted from a prior login session. Never suppress `unauth_landing_hit`
+        # based on `has_sdk_token`; only real committed lobby UI clears it.
         unauth_landing_hit = (
             (
                 ("下载游戏" in text and "开始游戏" in text)
                 or (landing_page_hit and not has_token)
             )
             and not committed_lobby_auth
-            and not has_sdk_token
         )
 
         inspect_meta = {
@@ -1408,6 +1410,7 @@ class HypergryphCloudManager:
             "unauth_landing_hit": unauth_landing_hit,
             "lobby_auth_hit": lobby_auth_hit,
             "committed_lobby_auth": committed_lobby_auth,
+            "text_excerpt": text[:120],
         }
 
         if (
@@ -1426,10 +1429,12 @@ class HypergryphCloudManager:
                 self.last_checked_at = time.time()
             return self.get_status()
 
-        # 5. Logged-in lobby: require committed lobby UI or committed cloud-game-web:user isLogin
-        # with rendered page content (never report logged_in_lobby solely from a transient/partial cookie
-        # while the page is blank or mid-OAuth redirect).
-        if committed_lobby_auth or (has_sdk_token and bool(text)):
+        # 5. Logged-in lobby: strictly require committed lobby UI (`committed_lobby_auth`).
+        # Stale localStorage["cloud-game-web:user"].isLogin (`has_sdk_token`) persists across
+        # browser restarts before React finishes async `checkLogin()` hydration; reporting
+        # `logged_in_lobby` prematurely causes `enter_game()` to click "开始游戏" while
+        # `h.W5()` is still false (which opens the login dialog and triggers false session expiry).
+        if committed_lobby_auth:
             self._update_cloud_quota(raw_text, logged_in=True, in_game=False)
             with self._lock:
                 self.state = "logged_in_lobby"
@@ -1688,22 +1693,32 @@ class HypergryphCloudManager:
                 )
                 if not hard_unauth:
                     now = time.monotonic()
-                    if need_login_since is None:
+                    first_wait = need_login_since is None
+                    if first_wait:
                         need_login_since = now
                     if login_hydration_grace is not None:
                         eff_grace = max(0.0, float(login_hydration_grace))
                     else:
-                        base_grace = 10.0 if meta.get("has_token") else 2.5
+                        base_grace = 15.0 if (meta.get("has_token") or meta.get("has_sdk_token")) else 2.5
                         eff_grace = min(base_grace, max(0.5, (deadline - start_time) * 0.5))
                     if (now - need_login_since) < eff_grace:
-                        logger.debug(
-                            "Transient need_login during SPA hydration (has_token=%s, elapsed=%.2fs/%.2fs); retrying...",
+                        log_fn = logger.info if first_wait else logger.debug
+                        log_fn(
+                            "Transient need_login during SPA hydration (has_token=%s, has_sdk_token=%s, elapsed=%.2fs/%.2fs, excerpt=%r); waiting...",
                             bool(meta.get("has_token")),
+                            bool(meta.get("has_sdk_token")),
                             now - need_login_since,
                             eff_grace,
+                            str(meta.get("text_excerpt") or "")[:80],
                         )
                         time.sleep(min(0.5, max(0.05, float(poll_interval))))
                         continue
+                logger.warning(
+                    "Cloud login required (seen_logged_in=%s, hard_unauth=%s, meta=%s)",
+                    seen_logged_in,
+                    hard_unauth,
+                    meta,
+                )
                 raise CloudLoginRequiredError("《云·终末地》登录态不存在或已过期，请先通过 Web 控制台扫码或手机号登录")
 
             if state in ("logged_in_lobby", "in_queue", "in_game"):
