@@ -571,6 +571,16 @@ class HeadlessRuntime:
     def _stop_task_browser_locked(self) -> None:
         if self._browser_capture is not None:
             task_cap = self._browser_capture
+            if (
+                self.cloud.state in ("in_game", "in_queue")
+                and task_cap.connected()
+            ):
+                exit_fn = getattr(self.cloud, "exit_game", None)
+                if callable(exit_fn):
+                    try:
+                        exit_fn(timeout=2.5)
+                    except Exception as e:
+                        logger.debug("Best-effort cloud exit_game before browser close failed: %s", e)
             self._browser_capture = None
             try:
                 task_cap.close()

@@ -137,6 +137,134 @@ CONNECTION_ERROR_MARKERS = (
     "断开连接",
 )
 
+# Retryable Hypergryph dispatch / queue / runtime error modals (codes 21002, 21003,
+# 22001-22003, 6017/6114/504/-1, 6076/6095-6108, etc.) that require clicking "知道了"
+# (which invokes Hypergryph's gameManager.exitGame()) and backing off before retrying.
+DATA_PROCESSING_MODAL_MARKERS = (
+    "您上次游戏的数据正在火速处理中",
+    "上次游戏的数据正在",
+)
+
+SESSION_RETRY_MODAL_MARKERS = (
+    "您上次游戏的数据正在火速处理中",
+    "上次游戏的数据正在",
+    "当前节点排队人数过多",
+    "测速失败，请稍后再试",
+    "排队异常，请稍后再进行排队",
+    "当前网络异常，请检查网络连接后重试",
+    "排队超时",
+    "账号在其他设备开始排队",
+    "排队已过号",
+    "游戏运行异常，请稍后重试",
+    "开始游戏失败",
+)
+
+# Rate-limit toast (code 12105): do NOT click "开始游戏", enforce backoff.
+RATE_LIMIT_TOAST_MARKERS = (
+    "操作太快了，请稍后再试",
+)
+
+# New-version modal (code 12107): click "刷新页面" (or reload page).
+NEW_VERSION_MODAL_MARKERS = (
+    "有新版本，请刷新页面以更新",
+)
+
+# In-flight startup loading overlays (mask: true) while Welink init/speed-test/dispatch runs.
+# Re-clicking "开始游戏" via DOM .click() while these are active collides with /api/v1/session/dispatch.
+INFLIGHT_STARTUP_MARKERS = (
+    "正在检测网络环境",
+    "正在恢复排队进程",
+    "正在分配",
+    "正在连接",
+)
+
+DEFAULT_START_CLICK_COOLDOWN = 12.0
+DEFAULT_DATA_PROCESSING_BACKOFF = 10.0
+DEFAULT_SESSION_RETRY_BACKOFF = 8.0
+DEFAULT_RATE_LIMIT_BACKOFF = 10.0
+DEFAULT_NEW_VERSION_BACKOFF = 5.0
+DEFAULT_CONNECTION_ERROR_BACKOFF = 6.0
+
+_CLICK_TEXT_BUTTON_JS_TEMPLATE = """(labels) => {
+    const requireUnobscured = __REQUIRE_UNOBSCURED__;
+    const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const isVisible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+        const r = el.getBoundingClientRect();
+        return r.width >= 10 && r.height >= 10;
+    };
+    const isDisabled = (el) => {
+        let cur = el;
+        for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement) {
+            if (cur.disabled === true) return true;
+            if (cur.hasAttribute && cur.hasAttribute('disabled')) return true;
+            const aria = cur.getAttribute ? String(cur.getAttribute('aria-disabled') || '').toLowerCase() : '';
+            if (aria === 'true') return true;
+            const cls = String(cur.className || '').toLowerCase();
+            if (/(^|[\\s_-])disabled($|[\\s_-])/.test(cls) || cls.includes('is-disabled') || cls.includes('btn-disabled')) return true;
+        }
+        return false;
+    };
+    const isUnobscured = (el) => {
+        if (!requireUnobscured) return true;
+        if (typeof document.elementFromPoint !== 'function') return true;
+        const r = el.getBoundingClientRect();
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)) return false;
+        const hit = document.elementFromPoint(cx, cy);
+        if (!hit) return false;
+        if (hit === el) return true;
+        if (typeof el.contains === 'function' && el.contains(hit)) return true;
+        if (
+            hit !== document.body &&
+            hit !== document.documentElement &&
+            typeof hit.contains === 'function' &&
+            hit.contains(el)
+        ) {
+            return true;
+        }
+        if (typeof el.closest === 'function') {
+            const btn = el.closest('button, [role="button"], a');
+            if (btn && (btn === hit || (typeof btn.contains === 'function' && btn.contains(hit)))) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const nodes = Array.from(document.querySelectorAll('button, [role="button"], a, div, span'));
+    for (const want of labels) {
+        let best = null;
+        let bestLen = 1e9;
+        for (const el of nodes) {
+            if (!isVisible(el) || isDisabled(el)) continue;
+            const txt = norm(el.innerText || el.textContent);
+            if (!txt || !txt.includes(want)) continue;
+            if (txt.length > want.length + 18) continue;
+            if (!isUnobscured(el)) continue;
+            if (txt.length < bestLen) {
+                best = el;
+                bestLen = txt.length;
+            }
+        }
+        if (best) {
+            const r = best.getBoundingClientRect();
+            best.click();
+            return { clicked: true, label: want, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        }
+    }
+    return { clicked: false, label: '' };
+}"""
+
+
+def _build_click_text_button_js(*, require_unobscured: bool = False) -> str:
+    return _CLICK_TEXT_BUTTON_JS_TEMPLATE.replace(
+        "__REQUIRE_UNOBSCURED__",
+        "true" if require_unobscured else "false",
+    )
+
 CAPTCHA_SELECTORS = [
     ".geetest_panel .geetest_panel_box",
     ".geetest_popup_box",
@@ -1108,6 +1236,8 @@ class HypergryphCloudManager:
         self._last_snapshot_saved_at: float = 0.0
         self._last_snapshot_tag: str = ""
         self._last_disabled_agreement_log_at: float = 0.0
+        self._last_startup_inflight_log_at: float = 0.0
+        self._last_rate_limit_log_at: float = 0.0
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -1457,53 +1587,16 @@ class HypergryphCloudManager:
 
     # ── UI button click helpers ──
 
-    def _click_text_button(self, labels: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    def _click_text_button(
+        self,
+        labels: list[str] | tuple[str, ...],
+        *,
+        require_unobscured: bool = False,
+    ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
             return {"clicked": False, "label": ""}
-        script = """(labels) => {
-            const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
-            const isVisible = (el) => {
-                if (!el) return false;
-                const st = window.getComputedStyle(el);
-                if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
-                const r = el.getBoundingClientRect();
-                return r.width >= 10 && r.height >= 10;
-            };
-            const isDisabled = (el) => {
-                let cur = el;
-                for (let depth = 0; cur && depth < 3; depth++, cur = cur.parentElement) {
-                    if (cur.disabled === true) return true;
-                    if (cur.hasAttribute && cur.hasAttribute('disabled')) return true;
-                    const aria = cur.getAttribute ? String(cur.getAttribute('aria-disabled') || '').toLowerCase() : '';
-                    if (aria === 'true') return true;
-                    const cls = String(cur.className || '').toLowerCase();
-                    if (/(^|[\\s_-])disabled($|[\\s_-])/.test(cls) || cls.includes('is-disabled') || cls.includes('btn-disabled')) return true;
-                }
-                return false;
-            };
-            const nodes = Array.from(document.querySelectorAll('button, [role="button"], a, div, span'));
-            for (const want of labels) {
-                let best = null;
-                let bestLen = 1e9;
-                for (const el of nodes) {
-                    if (!isVisible(el) || isDisabled(el)) continue;
-                    const txt = norm(el.innerText || el.textContent);
-                    if (!txt || !txt.includes(want)) continue;
-                    if (txt.length > want.length + 18) continue;
-                    if (txt.length < bestLen) {
-                        best = el;
-                        bestLen = txt.length;
-                    }
-                }
-                if (best) {
-                    const r = best.getBoundingClientRect();
-                    best.click();
-                    return { clicked: true, label: want, x: r.left + r.width / 2, y: r.top + r.height / 2 };
-                }
-            }
-            return { clicked: false, label: '' };
-        }"""
+        script = _build_click_text_button_js(require_unobscured=require_unobscured)
         frames = cap.evaluate_all_frames(script, list(labels))
         for item in frames:
             res = item.get("result")
@@ -1591,29 +1684,305 @@ class HypergryphCloudManager:
             return disabled_hit
         return empty
 
-    def _dismiss_transient_modals(self) -> bool:
-        """Handle agreement modals, connection timeout / failed start / resume-queue modals."""
+    def _dismiss_transient_modals(self) -> dict[str, Any]:
+        """Handle agreement, resume-queue, ready-to-enter, new-version, rate-limit,
+        retryable dispatch/session modals (e.g. code 21002), connection errors, and
+        in-flight startup masks.
+
+        Returns a structured dict with keys:
+        ``dismissed``, ``in_flight``, ``kind``, ``marker``, ``button``, ``backoff_sec``.
+        """
+        empty: dict[str, Any] = {
+            "dismissed": False,
+            "in_flight": False,
+            "kind": "",
+            "marker": "",
+            "button": "",
+            "backoff_sec": 0.0,
+        }
         agree = self._accept_agreement_modal()
         if agree.get("accepted"):
-            return True
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "agreement",
+                "marker": str(agree.get("excerpt") or "")[:60],
+                "button": str(agree.get("button") or agree.get("label") or ""),
+            }
         if agree.get("found") and agree.get("disabled"):
-            return True
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "agreement_pending",
+                "marker": str(agree.get("excerpt") or "")[:60],
+                "button": str(agree.get("button") or agree.get("label") or ""),
+            }
+
         snap = self._collect_page_snapshot()
         text = snap.get("combined_text", "")
         if "有正在进行中的排队" in text:
             res = self._click_text_button(["继续排队", "继续", "确定", "确认"])
-            return bool(res.get("clicked"))
+            if res.get("clicked"):
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "resume_queue",
+                    "marker": "有正在进行中的排队",
+                    "button": str(res.get("label") or ""),
+                }
         if "排队完成" in text:
             res = self._click_text_button(["进入游戏", "点击进入游戏", "立即进入"])
-            return bool(res.get("clicked"))
-        if any(m in text for m in CONNECTION_ERROR_MARKERS):
+            if res.get("clicked"):
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "queue_ready",
+                    "marker": "排队完成",
+                    "button": str(res.get("label") or ""),
+                }
+
+        # Code 12107: new cloud web version requires page refresh
+        version_marker = next((m for m in NEW_VERSION_MODAL_MARKERS if m in text), "")
+        if version_marker:
+            res = self._click_text_button(["刷新页面", "立即刷新", "确定"])
+            btn_label = str(res.get("label") or "")
+            if not res.get("clicked"):
+                cap = self._capture()
+                eval_fn = getattr(cap, "evaluate_js", None) if (cap is not None and cap.connected()) else None
+                if callable(eval_fn):
+                    try:
+                        eval_fn("() => { window.location.reload(); return true; }")
+                        btn_label = "window.location.reload"
+                    except Exception:
+                        pass
+            logger.info(
+                "Handled Hypergryph new-version modal %r via %r; backing off %.1fs before retry.",
+                version_marker,
+                btn_label or "reload",
+                DEFAULT_NEW_VERSION_BACKOFF,
+            )
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "new_version",
+                "marker": version_marker,
+                "button": btn_label,
+                "backoff_sec": DEFAULT_NEW_VERSION_BACKOFF,
+            }
+
+        # Retryable session/dispatch/queue/runtime modals (code 21002, 21003, 22001-22003, 6076, etc.)
+        retry_marker = next((m for m in SESSION_RETRY_MODAL_MARKERS if m in text), "")
+        if retry_marker:
+            backoff = (
+                DEFAULT_DATA_PROCESSING_BACKOFF
+                if any(m in text for m in DATA_PROCESSING_MODAL_MARKERS)
+                else DEFAULT_SESSION_RETRY_BACKOFF
+            )
+            res = self._click_text_button(["知道了", "我知道了", "确定", "确认"])
+            if res.get("clicked"):
+                btn_label = str(res.get("label") or "")
+                logger.info(
+                    "Dismissed Hypergryph retryable modal %r via %r; backing off %.1fs before retrying start.",
+                    retry_marker,
+                    btn_label,
+                    backoff,
+                )
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "session_retry",
+                    "marker": retry_marker,
+                    "button": btn_label,
+                    "backoff_sec": backoff,
+                }
+            # Modal text is visible even if button is still animating; never click-through onto 开始游戏
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "session_retry_pending",
+                "marker": retry_marker,
+                "backoff_sec": min(backoff, 4.0),
+            }
+
+        # Code 12105 rate-limit toast: suppress clicking 开始游戏 and back off
+        rate_marker = next((m for m in RATE_LIMIT_TOAST_MARKERS if m in text), "")
+        if rate_marker:
+            now = time.monotonic()
+            if (now - self._last_rate_limit_log_at) >= 5.0:
+                self._last_rate_limit_log_at = now
+                logger.info(
+                    "Detected Hypergryph rate-limit toast %r; backing off %.1fs before retrying start.",
+                    rate_marker,
+                    DEFAULT_RATE_LIMIT_BACKOFF,
+                )
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "rate_limit",
+                "marker": rate_marker,
+                "backoff_sec": DEFAULT_RATE_LIMIT_BACKOFF,
+            }
+
+        conn_marker = next((m for m in CONNECTION_ERROR_MARKERS if m in text), "")
+        if conn_marker:
             res = self._click_text_button(["重试连接", "重新连接", "知道了", "确定", "退出游戏"])
-            return bool(res.get("clicked"))
+            if res.get("clicked"):
+                btn_label = str(res.get("label") or "")
+                backoff = DEFAULT_CONNECTION_ERROR_BACKOFF if btn_label in ("知道了", "确定", "退出游戏") else 0.0
+                logger.info(
+                    "Dismissed Hypergryph connection modal %r via %r (backoff=%.1fs).",
+                    conn_marker,
+                    btn_label,
+                    backoff,
+                )
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "connection_error",
+                    "marker": conn_marker,
+                    "button": btn_label,
+                    "backoff_sec": backoff,
+                }
+
         if "点击空白处继续" in text:
             cap = self._capture()
             if cap is not None and cap.connected():
                 cap.remote_click(cap.width / 2, cap.height / 2)
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "click_to_continue",
+                    "marker": "点击空白处继续",
+                }
+
+        # In-flight startup mask (e.g. "正在检测网络环境"): do not click 开始游戏 while active
+        inflight_marker = next((m for m in INFLIGHT_STARTUP_MARKERS if m in text), "")
+        if inflight_marker:
+            now = time.monotonic()
+            if (now - self._last_startup_inflight_log_at) >= 8.0:
+                self._last_startup_inflight_log_at = now
+                logger.info(
+                    "Hypergryph cloud startup in flight (%r); waiting without re-clicking start button.",
+                    inflight_marker,
+                )
+            return {
+                **empty,
+                "in_flight": True,
+                "kind": "startup_in_flight",
+                "marker": inflight_marker,
+                "backoff_sec": 4.0,
+            }
+
+        return empty
+
+    def exit_game(self, *, timeout: float = 2.5) -> bool:
+        """Best-effort graceful cloud game/queue exit before browser teardown.
+
+        Invokes Hypergryph's UI exit flow (``退出游戏`` -> ``确认退出`` / ``取消排队``)
+        so Welink sends ``用户主动退出`` and the backend releases the cloud session cleanly
+        instead of holding it in ``21002`` (``您上次游戏的数据正在火速处理中``).
+        Strictly bounded by ``timeout`` and never raises.
+        """
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            return False
+        with self._lock:
+            cur_state = self.state
+        if cur_state not in ("in_game", "in_queue"):
+            return False
+
+        deadline = time.monotonic() + max(0.2, min(5.0, float(timeout)))
+
+        def _remaining() -> float:
+            return max(0.0, deadline - time.monotonic())
+
+        try:
+            # 1. If a page exposes gameManager.exitGame globally, call it first as a fast path
+            eval_fn = getattr(cap, "evaluate_js", None)
+            if callable(eval_fn) and _remaining() > 0.1:
+                try:
+                    called = eval_fn(
+                        "() => { try { const gm = window.gameManager || (window.__CLOUD_GAME__ && window.__CLOUD_GAME__.gameManager);"
+                        " if (gm && typeof gm.exitGame === 'function') { gm.exitGame(1); return true; } } catch (e) {} return false; }"
+                    )
+                    if called is True:
+                        logger.info("Triggered Hypergryph graceful exitGame(1) via JS handle.")
+                        sleep_for = min(0.4, _remaining())
+                        if sleep_for > 0:
+                            time.sleep(sleep_for)
+                        return True
+                except Exception:
+                    pass
+
+            # 2. Queue exit path
+            if cur_state == "in_queue" and _remaining() > 0.1:
+                clicked = self._click_text_button(["取消排队", "退出排队"])
+                if clicked.get("clicked"):
+                    sleep_for = min(0.35, max(0.0, _remaining() - 0.1))
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    if _remaining() > 0.02:
+                        self._click_text_button(["确认取消", "确认退出", "确定", "确认"])
+                    logger.info("Requested graceful Hypergryph queue exit via UI.")
+                    sleep_for = min(0.35, _remaining())
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    return True
+                return False
+
+            # 3. In-game exit path: click "退出游戏" directly or open floating menu first
+            clicked_exit = self._click_text_button(["退出游戏"])
+            if not clicked_exit.get("clicked") and _remaining() > 0.4:
+                # Best-effort click on floating menu toggle button if menu is collapsed
+                try:
+                    cap.evaluate_all_frames(
+                        """() => {
+                            const isVis = (el) => {
+                                if (!el) return false;
+                                const st = window.getComputedStyle(el);
+                                if (!st || st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                                const r = el.getBoundingClientRect();
+                                return r.width >= 16 && r.height >= 16 && r.width <= 120 && r.height <= 120;
+                            };
+                            const cands = Array.from(document.querySelectorAll(
+                                'button, [role="button"], [class*="float"], [class*="ball"], [class*="menuTrigger"], [class*="menuBtn"]'
+                            ));
+                            for (const el of cands) {
+                                if (!isVis(el)) continue;
+                                const meta = (
+                                    String(el.getAttribute && el.getAttribute('aria-label') || '') + ' ' +
+                                    String(el.getAttribute && el.getAttribute('title') || '') + ' ' +
+                                    String(el.className || '')
+                                ).toLowerCase();
+                                if (/(悬浮|菜单|工具|控制|float|ball|menutrigger|menubtn)/.test(meta)) {
+                                    el.click();
+                                    return true;
+                                }
+                            }
+                            return false;
+                        }"""
+                    )
+                except Exception:
+                    pass
+                sleep_for = min(0.3, max(0.0, _remaining() - 0.15))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                if _remaining() > 0.05:
+                    clicked_exit = self._click_text_button(["退出游戏"])
+
+            if clicked_exit.get("clicked"):
+                sleep_for = min(0.35, max(0.0, _remaining() - 0.1))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                if _remaining() > 0.02:
+                    self._click_text_button(["确认退出", "确定", "确认"])
+                logger.info("Requested graceful Hypergryph in-game exit via UI.")
+                sleep_for = min(0.5, _remaining())
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
                 return True
+        except Exception as e:
+            logger.debug("Best-effort Hypergryph exit_game() ignored error: %s", e)
         return False
 
     # ── Enter game & queue polling ──
@@ -1627,6 +1996,8 @@ class HypergryphCloudManager:
         poll_interval: float = 1.5,
         on_quota: Callable[[dict[str, Any]], None] | None = None,
         login_hydration_grace: float | None = None,
+        start_click_cooldown: float = DEFAULT_START_CLICK_COOLDOWN,
+        retry_backoff_sec: float | None = None,
     ) -> dict[str, Any]:
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -1647,9 +2018,10 @@ class HypergryphCloudManager:
 
         cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
         max_wait = float(timeout if timeout is not None else cloud_cfg.get("queue_timeout", 3600))
+        eff_start_cooldown = max(0.0, float(start_click_cooldown))
         start_time = time.monotonic()
         deadline = start_time + max(10.0, max_wait)
-        last_start_click = 0.0
+        next_start_click_at = 0.0
         loading_since = start_time
         need_login_since: float | None = None
         seen_logged_in = False
@@ -1735,17 +2107,45 @@ class HypergryphCloudManager:
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《云·终末地》"}
 
-            # Dismiss transient prompts / resume queue / ready-to-enter
-            if self._dismiss_transient_modals():
+            # Dismiss transient prompts / retryable dispatch modals / in-flight startup masks
+            modal_res = self._dismiss_transient_modals()
+            if isinstance(modal_res, dict):
+                raw_backoff = float(modal_res.get("backoff_sec") or 0.0)
+                if raw_backoff > 0.0:
+                    kind = str(modal_res.get("kind") or "")
+                    if retry_backoff_sec is not None and kind in (
+                        "session_retry",
+                        "session_retry_pending",
+                        "rate_limit",
+                        "new_version",
+                        "connection_error",
+                    ):
+                        eff_backoff = max(0.0, float(retry_backoff_sec))
+                    elif kind == "startup_in_flight":
+                        eff_backoff = min(raw_backoff, eff_start_cooldown)
+                    else:
+                        eff_backoff = raw_backoff
+                    next_start_click_at = max(next_start_click_at, time.monotonic() + eff_backoff)
+                if modal_res.get("dismissed"):
+                    time.sleep(min(1.0, max(0.05, float(poll_interval))))
+                    continue
+                if modal_res.get("in_flight"):
+                    time.sleep(max(0.05, float(poll_interval)))
+                    continue
+            elif modal_res:
                 time.sleep(min(1.0, max(0.05, float(poll_interval))))
                 continue
 
             if state == "logged_in_lobby":
-                if time.monotonic() - last_start_click >= 4.0:
-                    clicked = self._click_text_button(["开始游戏", "进入游戏", "立即体验", "启动游戏"])
+                now_mono = time.monotonic()
+                if now_mono >= next_start_click_at:
+                    clicked = self._click_text_button(
+                        ["开始游戏", "进入游戏", "立即体验", "启动游戏"],
+                        require_unobscured=True,
+                    )
                     if clicked.get("clicked"):
                         logger.info("Clicked cloud game start button: %s", clicked.get("label"))
-                        last_start_click = time.monotonic()
+                        next_start_click_at = time.monotonic() + eff_start_cooldown
             elif state == "in_queue":
                 q = self.queue_info or {}
                 if q.get("ready_to_enter"):
@@ -1753,7 +2153,7 @@ class HypergryphCloudManager:
                 logger.info("Waiting in《云·终末地》queue: %s", q.get("excerpt", "")[:80])
             elif state == "loading":
                 if time.monotonic() - loading_since > 25.0:
-                    self._click_text_button(["开始游戏", "重新加载"])
+                    self._click_text_button(["开始游戏", "重新加载"], require_unobscured=True)
                     loading_since = time.monotonic()
 
             time.sleep(max(0.05, float(poll_interval)))

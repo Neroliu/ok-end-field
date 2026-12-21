@@ -3630,5 +3630,490 @@ def test_persisted_sdk_token_on_unhydrated_landing_waits_before_clicking_start(t
         assert (time.monotonic() - t1) < 1.0
 
 
+def test_enter_game_dismisses_21002_data_processing_modal_backs_off_and_recovers(tmp_path: Path):
+    """Regression for code 21002 ('您上次游戏的数据正在火速处理中，请稍后再试'):
+    1. _dismiss_transient_modals() recognizes the modal, clicks '知道了' (which invokes
+       Hypergryph's gameManager.exitGame()), and reports default 10.0s backoff.
+    2. enter_game() does NOT click-through onto obscured '开始游戏', enforces the backoff
+       before retrying '开始游戏', and enters in_game once backend processing finishes.
+    """
+    import time
+    from plugins.headless_cloud.hypergryph_cloud import DEFAULT_DATA_PROCESSING_BACKOFF
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    lobby_text = "首页 通行证UID：10009999 未开通畅玩卡 免费时长 600分钟 协议点 0个 开始游戏"
+    modal_21002_text = (
+        lobby_text + " 提示 您上次游戏的数据正在火速处理中，请稍后再试 知道了"
+    )
+    cap.text = lobby_text
+
+    events: list[tuple[str, float]] = []
+    start_attempts = 0
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval(script: str, arg: Any = None):
+        nonlocal start_attempts
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False}}]
+        if isinstance(arg, list):
+            if "知道了" in arg and "您上次游戏的数据正在火速处理中" in cap.text:
+                events.append(("dismiss_21002", time.monotonic()))
+                cap.text = lobby_text
+                return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "知道了"}}]
+            if "开始游戏" in arg:
+                assert "您上次游戏的数据正在火速处理中" not in cap.text, "Must never click 开始游戏 while 21002 modal is open"
+                start_attempts += 1
+                events.append((f"start_{start_attempts}", time.monotonic()))
+                if start_attempts == 1:
+                    cap.text = modal_21002_text
+                else:
+                    cap.has_stream = True
+                return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # First verify direct _dismiss_transient_modals() reports exact default 10s backoff
+    cap.text = modal_21002_text
+    direct_res = mgr._dismiss_transient_modals()
+    assert direct_res["dismissed"] is True
+    assert direct_res["kind"] == "session_retry"
+    assert direct_res["button"] == "知道了"
+    assert direct_res["backoff_sec"] == DEFAULT_DATA_PROCESSING_BACKOFF
+    assert "您上次游戏的数据正在火速处理中" in direct_res["marker"]
+
+    # Now verify full enter_game() lifecycle with measurable backoff (0.3s in unit test)
+    events.clear()
+    start_attempts = 0
+    cap.text = lobby_text
+    cap.has_stream = False
+    res = mgr.enter_game(
+        timeout=5.0,
+        poll_interval=0.05,
+        start_click_cooldown=0.1,
+        retry_backoff_sec=0.3,
+    )
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    names = [name for name, _ in events]
+    assert names == ["start_1", "dismiss_21002", "start_2"]
+    t_dismiss = events[1][1]
+    t_retry = events[2][1]
+    assert (t_retry - t_dismiss) >= 0.25, f"Expected backoff >= 0.25s, got {t_retry - t_dismiss:.3f}s"
+
+
+def test_enter_game_suppresses_duplicate_start_clicks_during_inflight_startup_mask(tmp_path: Path):
+    """Regression: clicking '开始游戏' shows '正在检测网络环境' while Welink speed-test
+    and /api/v1/session/dispatch run. enter_game() must NOT click '开始游戏' a second time
+    while the in-flight mask is visible, and default start_click_cooldown must be 12.0s.
+    """
+    import inspect
+    from plugins.headless_cloud.hypergryph_cloud import DEFAULT_START_CLICK_COOLDOWN
+
+    sig = inspect.signature(HypergryphCloudManager.enter_game)
+    assert sig.parameters["start_click_cooldown"].default == 12.0
+    assert DEFAULT_START_CLICK_COOLDOWN == 12.0
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    lobby_text = "首页 通行证UID：20008888 未开通畅玩卡 免费时长 600分钟 协议点 0个 开始游戏"
+    cap.text = lobby_text
+
+    start_clicks = 0
+    inflight_polls = 0
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval(script: str, arg: Any = None):
+        nonlocal start_clicks, inflight_polls
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False}}]
+        if isinstance(arg, list) and "开始游戏" in arg:
+            start_clicks += 1
+            # Simulate full-screen loading mask "正在检测网络环境" appearing over the lobby
+            cap.text = lobby_text + " 正在检测网络环境"
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        if "document.body.innerText" in script and "正在检测网络环境" in cap.text:
+            inflight_polls += 1
+            # Stay in-flight for 8 snapshot polls (well past small start_click_cooldown=0.05s)
+            if inflight_polls >= 8:
+                cap.has_stream = True
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+    res = mgr.enter_game(timeout=5.0, poll_interval=0.05, start_click_cooldown=0.05)
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    assert inflight_polls >= 8
+    assert start_clicks == 1, f"Expected exactly 1 start click during in-flight mask, got {start_clicks}"
+
+
+def test_click_text_button_js_require_unobscured_blocks_occluded_start_button():
+    """Execute real _build_click_text_button_js in Node with document.elementFromPoint()
+    to verify require_unobscured=True blocks clicking an occluded '开始游戏' behind a modal
+    backdrop while still clicking visible modal buttons ('知道了') and unobscured buttons.
+    """
+    import os
+    import shutil
+    import subprocess
+    from plugins.headless_cloud.hypergryph_cloud import _build_click_text_button_js
+
+    node_bin = shutil.which("node")
+    assert node_bin is not None, "node is required to validate _CLICK_TEXT_BUTTON_JS_TEMPLATE"
+
+    harness = r"""
+const strictFn = eval('(' + process.env.CLICK_JS_STRICT + ')');
+const looseFn = eval('(' + process.env.CLICK_JS_LOOSE + ')');
+
+class El {
+    constructor(tag, opts = {}) {
+        this.tagName = tag.toUpperCase();
+        this.className = opts.className || '';
+        this.attrs = Object.assign({}, opts.attrs || {});
+        this.style = Object.assign({ display: 'block', visibility: 'visible', opacity: '1' }, opts.style || {});
+        this.rect = Object.assign({ left: 100, top: 100, width: 140, height: 48 }, opts.rect || {});
+        this.disabled = Boolean(opts.disabled);
+        this._text = opts.text || '';
+        this.children = [];
+        this.parentElement = null;
+        this.clicked = 0;
+    }
+    appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
+    get innerText() {
+        const parts = [];
+        if (this._text) parts.push(this._text);
+        for (const c of this.children) { if (c.innerText) parts.push(c.innerText); }
+        return parts.join(' ');
+    }
+    get textContent() { return this.innerText; }
+    getAttribute(k) { return this.attrs[k] !== undefined ? this.attrs[k] : null; }
+    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k); }
+    getBoundingClientRect() { return this.rect; }
+    contains(other) {
+        let cur = other;
+        while (cur) { if (cur === this) return true; cur = cur.parentElement; }
+        return false;
+    }
+    closest(sel) {
+        let cur = this;
+        const parts = String(sel || '').split(',').map((s) => s.trim().toLowerCase());
+        while (cur) {
+            for (const p of parts) {
+                if (p === 'button' && cur.tagName === 'BUTTON') return cur;
+                if (p === 'a' && cur.tagName === 'A') return cur;
+                if (p === '[role="button"]' && String(cur.attrs.role || '').toLowerCase() === 'button') return cur;
+            }
+            cur = cur.parentElement;
+        }
+        return null;
+    }
+    click() { this.clicked += 1; }
+}
+
+function setupScene(hitProvider) {
+    const body = new El('body');
+    const root = new El('div');
+    const startBtn = new El('button', { rect: { left: 800, top: 600, width: 200, height: 50 } });
+    const startDeco = new El('span', { rect: { left: 800, top: 600, width: 200, height: 50 } });
+    const startLabel = new El('span', { text: '开始游戏', rect: { left: 800, top: 600, width: 200, height: 50 } });
+    startBtn.appendChild(startDeco);
+    startBtn.appendChild(startLabel);
+    root.appendChild(startBtn);
+    body.appendChild(root);
+
+    const backdrop = new El('div', { className: 'modal-backdrop', rect: { left: 0, top: 0, width: 1920, height: 1080 } });
+    const modalBody = new El('div', { text: '提示 您上次游戏的数据正在火速处理中，请稍后再试', rect: { left: 760, top: 440, width: 400, height: 80 } });
+    const okBtn = new El('button', { text: '知道了', rect: { left: 860, top: 520, width: 200, height: 40 } });
+    backdrop.appendChild(modalBody);
+    backdrop.appendChild(okBtn);
+    body.appendChild(backdrop);
+
+    const allNodes = [startBtn, startDeco, startLabel, backdrop, modalBody, okBtn];
+    global.window = { getComputedStyle: (el) => el.style };
+    global.document = {
+        body,
+        documentElement: new El('html'),
+        querySelectorAll: () => allNodes,
+        elementFromPoint: (x, y) => hitProvider(x, y, { body, startBtn, startDeco, startLabel, backdrop, modalBody, okBtn }),
+    };
+    return { body, startBtn, startDeco, startLabel, backdrop, modalBody, okBtn };
+}
+
+// Case 1: Modal backdrop occludes 开始游戏 -> strict mode refuses click; loose mode clicks; modal button '知道了' still clickable
+const s1 = setupScene((x, y, els) => (y >= 580 ? els.backdrop : els.okBtn));
+const r1_strict_start = strictFn(['开始游戏']);
+const r1_strict_ok = strictFn(['知道了']);
+const r1_loose_start = looseFn(['开始游戏']);
+
+// Case 2: Unobscured 开始游戏 where elementFromPoint returns sibling decorative span inside same <button>
+const s2 = setupScene((x, y, els) => els.startDeco);
+const r2_strict_start = strictFn(['开始游戏']);
+
+// Case 3: Unobscured 开始游戏 where elementFromPoint returns label span directly
+const s3 = setupScene((x, y, els) => els.startLabel);
+const r3_strict_start = strictFn(['开始游戏']);
+
+// Case 4: pointer-events:none falls through to document.body -> strict mode refuses click
+const s4 = setupScene((x, y, els) => els.body);
+const r4_strict_start = strictFn(['开始游戏']);
+
+console.log(JSON.stringify({
+    c1: { r1_strict_start, r1_strict_ok, r1_loose_start, startClicks: s1.startBtn.clicked + s1.startLabel.clicked, okClicks: s1.okBtn.clicked },
+    c2: { r2_strict_start, startClicks: s2.startBtn.clicked + s2.startLabel.clicked },
+    c3: { r3_strict_start, startClicks: s3.startBtn.clicked + s3.startLabel.clicked },
+    c4: { r4_strict_start, startClicks: s4.startBtn.clicked + s4.startLabel.clicked },
+}));
+"""
+    env = dict(os.environ)
+    env["CLICK_JS_STRICT"] = _build_click_text_button_js(require_unobscured=True)
+    env["CLICK_JS_LOOSE"] = _build_click_text_button_js(require_unobscured=False)
+    proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, env=env, timeout=15)
+    assert proc.returncode == 0, f"Node harness failed: {proc.stderr}"
+    out = json.loads(proc.stdout.strip())
+
+    assert out["c1"]["r1_strict_start"]["clicked"] is False
+    assert out["c1"]["r1_strict_ok"]["clicked"] is True
+    assert out["c1"]["okClicks"] == 1
+    assert out["c1"]["r1_loose_start"]["clicked"] is True
+    assert out["c1"]["startClicks"] == 1
+    assert out["c2"]["r2_strict_start"]["clicked"] is True
+    assert out["c2"]["startClicks"] == 1
+    assert out["c3"]["r3_strict_start"]["clicked"] is True
+    assert out["c3"]["startClicks"] == 1
+    assert out["c4"]["r4_strict_start"]["clicked"] is False
+    assert out["c4"]["startClicks"] == 0
+
+
+def test_dismiss_transient_modals_rate_limit_and_other_retryable_codes(tmp_path: Path):
+    """Verify rate-limit toast (12105), retryable modals (21003, 6076, 22001, 22002,
+    22003, 6017), and new-version modal (12107) are cleanly handled with proper backoff.
+    """
+    import time
+    from plugins.headless_cloud.hypergryph_cloud import (
+        DEFAULT_NEW_VERSION_BACKOFF,
+        DEFAULT_RATE_LIMIT_BACKOFF,
+        DEFAULT_SESSION_RETRY_BACKOFF,
+    )
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cap = _FakeCapture()
+    cap.auth = {
+        "has_token": True,
+        "has_sdk_token": True,
+        "cuid": "",
+        "cookie_keys": ["ACCOUNT"],
+        "storage_keys": ["cloud-game-web:user:isLogin"],
+    }
+    lobby_text = "首页 通行证UID：30007777 免费时长 600分钟 退出登录 开始游戏"
+    clicked_labels: list[str] = []
+    available_buttons: set[str] | None = None
+    reloaded = 0
+    orig_eval = cap.evaluate_all_frames
+
+    def _eval(script: str, arg: Any = None):
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False}}]
+        if isinstance(arg, list):
+            for want in arg:
+                has_btn = (want in available_buttons) if available_buttons is not None else (want in cap.text)
+                if has_btn:
+                    clicked_labels.append(want)
+                    return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": want}}]
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": False, "label": ""}}]
+        return orig_eval(script, arg)
+
+    def _eval_js(script: str, arg: Any = None):
+        nonlocal reloaded
+        if "location.reload" in script:
+            reloaded += 1
+            return True
+        return {}
+
+    cap.evaluate_all_frames = _eval  # type: ignore[method-assign]
+    cap.evaluate_js = _eval_js  # type: ignore[method-assign]
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=store.get,
+        logs_dir=tmp_path / "logs",
+        sessions_dir=tmp_path / "sessions",
+    )
+
+    # 1. Retryable modals: 21003, 6076, 22001, 22002, 22003, 6017
+    for msg in (
+        "提示 当前节点排队人数过多，请更换节点或稍后再试 知道了 更换节点",
+        "提示 游戏运行异常，请稍后重试(6076) 知道了",
+        "提示 排队超时，请保证排队过程网络畅通 知道了",
+        "提示 账号在其他设备开始排队，当前设备退出排队 知道了",
+        "提示 排队已过号，请勿在排队过程中离开过久 知道了",
+        "网络连接异常 当前网络异常，请检查网络连接后重试 知道了",
+    ):
+        clicked_labels.clear()
+        cap.text = f"{lobby_text} {msg}"
+        r = mgr._dismiss_transient_modals()
+        assert r["dismissed"] is True, msg
+        assert r["kind"] == "session_retry", msg
+        assert r["button"] == "知道了", msg
+        assert r["backoff_sec"] == DEFAULT_SESSION_RETRY_BACKOFF, msg
+        assert clicked_labels == ["知道了"], msg
+
+    # 2. New-version modal (12107): button click + reload fallback
+    clicked_labels.clear()
+    cap.text = f"{lobby_text} 云·终末地有新版本，请刷新页面以更新 刷新页面"
+    r_ver = mgr._dismiss_transient_modals()
+    assert r_ver["dismissed"] is True
+    assert r_ver["kind"] == "new_version"
+    assert r_ver["button"] == "刷新页面"
+    assert r_ver["backoff_sec"] == DEFAULT_NEW_VERSION_BACKOFF
+    assert clicked_labels == ["刷新页面"]
+
+    clicked_labels.clear()
+    available_buttons = set()
+    cap.text = f"{lobby_text} 云·终末地有新版本，请刷新页面以更新"
+    r_ver_fb = mgr._dismiss_transient_modals()
+    available_buttons = None
+    assert r_ver_fb["dismissed"] is True
+    assert r_ver_fb["kind"] == "new_version"
+    assert r_ver_fb["button"] == "window.location.reload"
+    assert reloaded == 1
+
+    # 3. Rate-limit toast (12105): no button click, 10s default backoff, and enter_game enforces backoff
+    clicked_labels.clear()
+    cap.text = f"{lobby_text} 操作太快了，请稍后再试"
+    r_rl = mgr._dismiss_transient_modals()
+    assert r_rl["dismissed"] is True
+    assert r_rl["kind"] == "rate_limit"
+    assert r_rl["backoff_sec"] == DEFAULT_RATE_LIMIT_BACKOFF
+    assert clicked_labels == []
+
+    # Verify enter_game() does not click '开始游戏' during 12105 toast and backs off after it clears
+    toast_polls = 0
+    start_ts: list[float] = []
+    toast_cleared_at: float = 0.0
+
+    def _eval_rl(script: str, arg: Any = None):
+        nonlocal toast_polls, toast_cleared_at
+        if isinstance(arg, dict) and "accept_labels" in arg:
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"found": False, "accepted": False}}]
+        if isinstance(arg, list) and "开始游戏" in arg:
+            assert "操作太快了" not in cap.text
+            start_ts.append(time.monotonic())
+            cap.has_stream = True
+            return [{"url": cap.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "开始游戏"}}]
+        if "document.body.innerText" in script and "操作太快了" in cap.text:
+            toast_polls += 1
+            if toast_polls >= 4:
+                cap.text = lobby_text
+                toast_cleared_at = time.monotonic()
+        return orig_eval(script, arg)
+
+    cap.evaluate_all_frames = _eval_rl  # type: ignore[method-assign]
+    cap.text = f"{lobby_text} 操作太快了，请稍后再试"
+    cap.has_stream = False
+    res = mgr.enter_game(timeout=5.0, poll_interval=0.05, retry_backoff_sec=0.25)
+    assert res["ok"] is True
+    assert len(start_ts) == 1
+    assert (start_ts[0] - toast_cleared_at) >= 0.18
+
+
+def test_exit_game_graceful_and_non_blocking_on_teardown(tmp_path: Path):
+    """Verify HypergryphCloudManager.exit_game() triggers graceful UI exit when in_game/in_queue,
+    is a no-op in lobby/stopped, and never blocks or breaks runtime.stop_browser(purpose='task').
+    """
+    from plugins.headless_cloud.runtime import HeadlessRuntime
+
+    # A. In-game graceful exit called before task_cap.close() in runtime.stop_browser(purpose='task')
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    events: list[str] = []
+
+    class _ExitFakeCap(_FakeCapture):
+        def evaluate_js(self, script: str, arg: Any = None):
+            return False
+
+        def evaluate_all_frames(self, script: str, arg: Any = None):
+            if isinstance(arg, list):
+                if "取消排队" in arg:
+                    events.append("click_cancel_queue")
+                    return [{"url": self.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "取消排队"}}]
+                if "确认取消" in arg:
+                    events.append("click_confirm_cancel")
+                    return [{"url": self.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "确认取消"}}]
+                if "退出游戏" in arg:
+                    events.append("click_exit_game")
+                    return [{"url": self.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "退出游戏"}}]
+                if "确认退出" in arg:
+                    events.append("click_confirm_exit")
+                    return [{"url": self.url, "is_main": True, "offset": [0.0, 0.0], "result": {"clicked": True, "label": "确认退出"}}]
+            return super().evaluate_all_frames(script, arg)
+
+        def close(self) -> None:
+            events.append("close_browser")
+            self._connected = False
+
+    cap_game = _ExitFakeCap()
+    rt._browser_capture = cap_game
+    rt.cloud.state = "in_game"
+    rt.stop_browser(purpose="task")
+    assert events == ["click_exit_game", "click_confirm_exit", "close_browser"]
+    assert rt._browser_capture is None
+
+    # B. In-queue graceful exit
+    events.clear()
+    cap_queue = _ExitFakeCap()
+    rt._browser_capture = cap_queue
+    rt.cloud.state = "in_queue"
+    assert rt.cloud.exit_game(timeout=0.3) is True
+    assert events == ["click_cancel_queue", "click_confirm_cancel"]
+
+    # C. Logged-in lobby: no-op (does NOT try to exit)
+    events.clear()
+    rt.cloud.state = "logged_in_lobby"
+    assert rt.cloud.exit_game(timeout=0.3) is False
+    assert events == []
+
+    # D. Broken browser / exception inside exit_game() NEVER breaks or blocks teardown
+    events.clear()
+
+    class _ExplodingExitCap(_ExitFakeCap):
+        def evaluate_js(self, script: str, arg: Any = None):
+            raise RuntimeError("cdp socket dead")
+
+        def evaluate_all_frames(self, script: str, arg: Any = None):
+            raise RuntimeError("cdp socket dead")
+
+    cap_err = _ExplodingExitCap()
+    rt._browser_capture = cap_err
+    rt.cloud.state = "in_game"
+    rt.stop_browser(purpose="task")
+    assert events == ["close_browser"]
+    assert rt._browser_capture is None
+
+
+
 
 
