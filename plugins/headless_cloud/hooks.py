@@ -23,11 +23,55 @@ _ACTIVE = False
 _ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
 
 
+def _mark_hook(replacement: Any, original: Any) -> Any:
+    """Tag a hook wrapper with its true underlying original for safe re-patching & restoration."""
+    true_orig = getattr(original, "_headless_hook_origin", original)
+    try:
+        setattr(replacement, "_headless_hook_origin", true_orig)
+    except Exception:
+        pass
+    return replacement
+
+
 def _patch(obj: Any, attr: str, replacement: Any) -> None:
     key = (obj, attr)
     if key not in _ORIGINALS:
-        _ORIGINALS[key] = getattr(obj, attr)
+        cur = getattr(obj, attr)
+        _ORIGINALS[key] = getattr(cur, "_headless_hook_origin", cur)
     setattr(obj, attr, replacement)
+
+
+def _get_original(obj: Any, attr: str) -> Any:
+    if (obj, attr) in _ORIGINALS:
+        return _ORIGINALS[(obj, attr)]
+    cur = getattr(obj, attr)
+    return getattr(cur, "_headless_hook_origin", cur)
+
+
+def _rebind_imported_symbol(
+    original: Any,
+    replacement: Any,
+    *,
+    module_prefixes: tuple[str, ...] = ("src.",),
+) -> int:
+    """Rebind already-imported ``from ... import ...`` references in loaded upstream modules.
+
+    Matches both the exact original function and any prior hook wrapper derived from it.
+    Every rebinding goes through ``_patch()`` so ``uninstall_hooks()`` restores exact originals.
+    """
+    _mark_hook(replacement, original)
+    rebound = 0
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith(module_prefixes):
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        for attr_name, attr_val in list(mod_dict.items()):
+            if attr_val is original or getattr(attr_val, "_headless_hook_origin", None) is original:
+                _patch(mod, attr_name, replacement)
+                rebound += 1
+    return rebound
 
 
 def uninstall_hooks() -> None:
@@ -38,6 +82,20 @@ def uninstall_hooks() -> None:
             setattr(obj, attr, orig)
         except Exception:
             pass
+    # Also restore any `from ... import ...` bindings created while hooks were active
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or not mod_name.startswith("src."):
+            continue
+        mod_dict = getattr(mod, "__dict__", None)
+        if not isinstance(mod_dict, dict):
+            continue
+        for attr_name, attr_val in list(mod_dict.items()):
+            true_orig = getattr(attr_val, "_headless_hook_origin", None)
+            if true_orig is not None:
+                try:
+                    setattr(mod, attr_name, true_orig)
+                except Exception:
+                    pass
     _ORIGINALS.clear()
     _ACTIVE = False
     _ACTIVE_CAPTURE_GETTER = None
@@ -287,12 +345,12 @@ def install_hooks(
     try:
         import src.interaction.Mouse as ef_mouse
 
-        orig_delta = ef_mouse.active_and_send_mouse_delta
-        orig_drag = ef_mouse.smooth_drag
-        orig_down = ef_mouse.click_down
-        orig_up = ef_mouse.click_up
-        orig_run_pos = ef_mouse.run_at_window_pos
-        orig_run_win = ef_mouse.run_in_window
+        orig_delta = _get_original(ef_mouse, "active_and_send_mouse_delta")
+        orig_drag = _get_original(ef_mouse, "smooth_drag")
+        orig_down = _get_original(ef_mouse, "click_down")
+        orig_up = _get_original(ef_mouse, "click_up")
+        orig_run_pos = _get_original(ef_mouse, "run_at_window_pos")
+        orig_run_win = _get_original(ef_mouse, "run_in_window")
 
         def _browser_mouse_delta(
             hwnd: Any,
@@ -365,6 +423,12 @@ def install_hooks(
         _patch(ef_mouse, "click_up", _browser_click_up)
         _patch(ef_mouse, "run_at_window_pos", _browser_run_at_window_pos)
         _patch(ef_mouse, "run_in_window", _browser_run_in_window)
+        _rebind_imported_symbol(orig_delta, _browser_mouse_delta)
+        _rebind_imported_symbol(orig_drag, _browser_smooth_drag)
+        _rebind_imported_symbol(orig_down, _browser_click_down)
+        _rebind_imported_symbol(orig_up, _browser_click_up)
+        _rebind_imported_symbol(orig_run_pos, _browser_run_at_window_pos)
+        _rebind_imported_symbol(orig_run_win, _browser_run_in_window)
         installed["ef_mouse"] = True
     except Exception as e:
         logger.debug("Skipping src.interaction.Mouse hook: %s", e)
@@ -374,10 +438,10 @@ def install_hooks(
     try:
         import src.image.login_screenshot as ef_login_shot
 
-        orig_cap_win = ef_login_shot.capture_window
-        orig_cap_scr = ef_login_shot.capture_window_by_screen
+        orig_cap_win = _get_original(ef_login_shot, "capture_window")
+        orig_cap_scr = _get_original(ef_login_shot, "capture_window_by_screen")
 
-        def _browser_pil_screenshot(hwnd: Any) -> Any:
+        def _capture_browser_pil() -> Any:
             cap = _get_active_capture()
             if cap is not None and cap.connected():
                 import io
@@ -389,10 +453,24 @@ def install_hooks(
                 bgr = cap.capture_bgr()
                 if bgr is not None:
                     return Image.fromarray(bgr[:, :, ::-1])
+            return None
+
+        def _browser_capture_window(hwnd: Any) -> Any:
+            img = _capture_browser_pil()
+            if img is not None:
+                return img
+            return orig_cap_win(hwnd)
+
+        def _browser_capture_window_by_screen(hwnd: Any) -> Any:
+            img = _capture_browser_pil()
+            if img is not None:
+                return img
             return orig_cap_scr(hwnd)
 
-        _patch(ef_login_shot, "capture_window", _browser_pil_screenshot)
-        _patch(ef_login_shot, "capture_window_by_screen", _browser_pil_screenshot)
+        _patch(ef_login_shot, "capture_window", _browser_capture_window)
+        _patch(ef_login_shot, "capture_window_by_screen", _browser_capture_window_by_screen)
+        _rebind_imported_symbol(orig_cap_win, _browser_capture_window)
+        _rebind_imported_symbol(orig_cap_scr, _browser_capture_window_by_screen)
         installed["ef_login_screenshot"] = True
     except Exception as e:
         logger.debug("Skipping src.image.login_screenshot hook: %s", e)
@@ -402,7 +480,7 @@ def install_hooks(
     try:
         import src.core.game_window as ef_gw
 
-        orig_find_hwnd = ef_gw.find_game_hwnd
+        orig_find_hwnd = _get_original(ef_gw, "find_game_hwnd")
 
         def _browser_find_game_hwnd(window_config: dict[str, Any], timeout: float = 10.0, interval: float = 0.2) -> int:
             cap = _get_active_capture()
@@ -411,12 +489,13 @@ def install_hooks(
             return orig_find_hwnd(window_config, timeout=timeout, interval=interval)
 
         _patch(ef_gw, "find_game_hwnd", _browser_find_game_hwnd)
+        _rebind_imported_symbol(orig_find_hwnd, _browser_find_game_hwnd)
         installed["ef_game_window"] = True
     except Exception as e:
         logger.debug("Skipping src.core.game_window hook: %s", e)
         installed["ef_game_window"] = False
 
-    # 6. Endfield ProcessManager & GameFlowMixin.press_esc safety hooks
+    # 6. Endfield ProcessManager, GameFlowMixin.press_esc, TopmostMixin, NavigationMixin.do_scroll & Ctrl-click hooks
     try:
         from src.core.base_mixin.process_manager import ProcessManager
 
@@ -436,12 +515,12 @@ def install_hooks(
     try:
         from src.core.base_mixin.game_flow_mixin import GameFlowMixin
 
-        orig_press_esc = GameFlowMixin.press_esc
+        orig_press_esc = _get_original(GameFlowMixin, "press_esc")
 
         def _browser_press_esc(self_gf: Any) -> None:
             cap = _get_active_capture()
             if cap is not None and cap.connected():
-                cap.remote_key("Escape", action="press", delay_ms=30)
+                cap.remote_key("Escape", action="press", delay_ms=50)
                 return
             orig_press_esc(self_gf)
 
@@ -472,6 +551,66 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping TopmostMixin hook: %s", e)
         installed["ef_topmost"] = False
+
+    try:
+        from src.tasks.navigation.mixin.navigation_mixin import NavigationMixin
+
+        orig_do_scroll = _get_original(NavigationMixin, "do_scroll")
+
+        def _browser_do_scroll(self_nav: Any, times: int, delta: int) -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                n_times = max(0, int(times))
+                if n_times <= 0 or not delta:
+                    return
+                scale_fn = getattr(self_nav, "resolution_scale", None)
+                scale = float(scale_fn()) if callable(scale_fn) else 1.0
+                scaled = int(round(scale * float(delta)))
+                if scaled == 0:
+                    scaled = 1 if delta > 0 else -1
+                # pyautogui.scroll(positive) scrolls UP; browser wheel deltaY < 0 scrolls UP
+                ticks = max(1, min(20, int(round(abs(scaled) / 120.0))))
+                step_delta_y = -120.0 if scaled > 0 else 120.0
+                cx = float(getattr(cap, "width", 1920) or 1920) * 0.5
+                cy = float(getattr(cap, "height", 1080) or 1080) * 0.5
+                for _ in range(n_times):
+                    for tick_idx in range(ticks):
+                        cap.remote_wheel(cx, cy, delta_y=step_delta_y)
+                        if tick_idx + 1 < ticks:
+                            time.sleep(0.012)
+                return
+            orig_do_scroll(self_nav, times, delta)
+
+        _patch(NavigationMixin, "do_scroll", _browser_do_scroll)
+        installed["ef_do_scroll"] = True
+    except Exception as e:
+        logger.debug("Skipping NavigationMixin.do_scroll hook: %s", e)
+        installed["ef_do_scroll"] = False
+
+    try:
+        from src.tasks.onetime.WarehouseTransferTask import WarehouseTransferTask
+
+        orig_ctrl_click = _get_original(WarehouseTransferTask, "_ctrl_click")
+
+        def _browser_ctrl_click(self_wt: Any, box: Any) -> None:
+            cap = _get_active_capture()
+            if cap is not None and cap.connected():
+                cap.remote_key("ControlLeft", action="down")
+                try:
+                    self_wt.sleep(0.03)
+                    self_wt.click(box, down_time=0.03, after_sleep=0, key="left")
+                    self_wt.sleep(0.03)
+                finally:
+                    cap.remote_key("ControlLeft", action="up")
+                self_wt.sleep(0.15)
+                return
+            orig_ctrl_click(self_wt, box)
+
+        _patch(WarehouseTransferTask, "_ctrl_click", _browser_ctrl_click)
+        installed["ef_warehouse_ctrl_click"] = True
+    except Exception as e:
+        logger.debug("Skipping WarehouseTransferTask._ctrl_click hook: %s", e)
+        installed["ef_warehouse_ctrl_click"] = False
 
     # 6b. In-game OCR maintenance detection hook
     if maintenance_checker is not None:

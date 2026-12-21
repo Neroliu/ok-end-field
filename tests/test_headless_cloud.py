@@ -4114,6 +4114,283 @@ def test_exit_game_graceful_and_non_blocking_on_teardown(tmp_path: Path):
     assert rt._browser_capture is None
 
 
+def test_hooks_rebind_preimported_upstream_symbols_and_bootstrap_order(tmp_path: Path, monkeypatch):
+    """Regression test: pre-imported src.* modules must NOT retain stale Win32 bindings
+    for find_game_hwnd / active_and_send_mouse_delta / smooth_drag / run_at_window_pos /
+    click_down / click_up / capture_window_by_screen, and bootstrap() installs hooks
+    before install_non_gui_upstream_patches().
+    """
+    import importlib.util
+    import json
+    import sys
+    import time
+
+    if importlib.util.find_spec("json5") is None and "json5" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "json5", json)
+
+    # Start from a clean unhooked baseline even if an earlier test called runtime.bootstrap().
+    uninstall_hooks()
+
+    # Pre-import upstream modules BEFORE install_hooks() to reproduce the exact production bug.
+    import src.core.base_mixin.game_flow_mixin as ef_gf
+    import src.core.base_mixin.runtime_mixin as ef_rt
+    import src.core.BaseEfTask as ef_base
+    import src.core.game_window as ef_gw
+    import src.image.login_screenshot as ef_ls
+    import src.interaction.EfInteraction as ef_inter
+    import src.interaction.Mouse as ef_mouse
+    import src.tasks.mixin.login_mixin as ef_login
+    import src.tasks.mixin.mouse_scan_mixin as ef_scan
+    from plugins.headless_cloud import runtime as rt_mod
+    from plugins.headless_cloud.runtime import HeadlessRuntime
+    from src.tasks.navigation.mixin.navigation_mixin import NavigationMixin
+    from src.tasks.onetime.WarehouseTransferTask import WarehouseTransferTask
+
+    orig_find_hwnd = ef_gw.find_game_hwnd
+    orig_delta = ef_mouse.active_and_send_mouse_delta
+    orig_drag = ef_mouse.smooth_drag
+    orig_down = ef_mouse.click_down
+    orig_up = ef_mouse.click_up
+    orig_run_pos = ef_mouse.run_at_window_pos
+    orig_cap_scr = ef_ls.capture_window_by_screen
+
+    assert ef_base.find_game_hwnd is orig_find_hwnd
+    assert ef_rt.send_mouse_delta is orig_delta
+    assert ef_rt.smooth_drag is orig_drag
+    assert ef_rt.run_at_window_pos is orig_run_pos
+    assert ef_gf.capture_window_by_screen is orig_cap_scr
+    assert ef_gf.run_at_window_pos is orig_run_pos
+    assert ef_inter.find_game_hwnd is orig_find_hwnd
+    assert ef_inter.active_and_send_mouse_delta is orig_delta
+    assert ef_login.run_at_window_pos is orig_run_pos
+    assert ef_scan.click_down is orig_down
+    assert ef_scan.click_up is orig_up
+
+    class _HookCap(_FakeCapture):
+        def __init__(self):
+            super().__init__()
+            self.focused = 0
+            self.wheels: list[tuple[float, float, float, float]] = []
+
+        def focus_game_surface(self) -> bool:
+            self.focused += 1
+            return True
+
+        def remote_wheel(self, x: float, y: float, delta_y: float = 0, delta_x: float = 0) -> bool:
+            self.wheels.append((x, y, delta_y, delta_x))
+            return True
+
+    cap = _HookCap()
+    try:
+        res = install_hooks(capture_getter=lambda: cap)
+        assert res["ef_mouse"] is True
+        assert res["ef_game_window"] is True
+        assert res["ef_login_screenshot"] is True
+        assert res["ef_do_scroll"] is True
+        assert res["ef_warehouse_ctrl_click"] is True
+
+        # 1. Pre-imported BaseEfTask.get_game_hwnd() must return 1 immediately (no 10s Win32 poll)
+        task_stub = ef_base.BaseEfTask.__new__(ef_base.BaseEfTask)
+        t0 = time.monotonic()
+        assert task_stub.get_game_hwnd() == 1
+        assert (time.monotonic() - t0) < 0.5
+
+        # 2. Pre-imported RuntimeMixin.active_and_send_mouse_delta() routes to browser, never prints invalid hwnd 0
+        assert task_stub.active_and_send_mouse_delta(0, 0, activate=True, only_activate=True) is True
+        assert cap.focused == 1
+        assert task_stub.active_and_send_mouse_delta(dx=85, dy=-25, steps=4, delay=0.0) is True
+        assert cap.deltas == [(85, -25)]
+
+        # 3. Pre-imported smooth_drag / run_at_window_pos / click_down / click_up / login_screenshot
+        class _DummyTask(ef_base.BaseEfTask):
+            width = 1920
+            height = 1080
+
+        drag_stub = _DummyTask.__new__(_DummyTask)
+        drag_stub.smooth_drag((0.1, 0.2), (0.5, 0.6), duration=0.1)
+        assert cap.drags == [(192.0, 216.0, 960.0, 648.0)]
+
+        called: list[str] = []
+        ef_rt.run_at_window_pos(1, lambda: called.append("rt"), 320, 180, 0.0)
+        ef_gf.run_at_window_pos(1, lambda: called.append("gf"), 400, 200, 0.0)
+        ef_login.run_at_window_pos(1, lambda: called.append("login"), 500, 250, 0.0)
+        assert called == ["rt", "gf", "login"]
+        assert (320.0, 180.0, "move:left") in cap.clicks
+        assert (400.0, 200.0, "move:left") in cap.clicks
+        assert (500.0, 250.0, "move:left") in cap.clicks
+
+        ef_scan.click_down(1, 111, 222, "right")
+        ef_scan.click_up(1, "right")
+        assert cap.clicks[-2] == (111.0, 222.0, "down:right")
+        assert cap.clicks[-1] == (-1.0, -1.0, "up:right")
+
+        assert ef_inter.find_game_hwnd({"exe": ["Endfield.exe"]}) == 1
+        assert ef_inter.active_and_send_mouse_delta(1, dx=12, dy=3, delay=0.0) is True
+        assert cap.deltas[-1] == (12, 3)
+
+        shot = ef_gf.capture_window_by_screen(1)
+        assert shot.size == (16, 16)
+
+        # 4. NavigationMixin.do_scroll() routes to cap.remote_wheel with correct sign
+        nav_stub = NavigationMixin.__new__(NavigationMixin)
+        nav_stub.resolution_scale = lambda: 1.0  # type: ignore[attr-defined]
+        nav_stub.do_scroll(1, 400)
+        assert len(cap.wheels) == 3
+        assert all(w[2] == -120.0 for w in cap.wheels)
+        cap.wheels.clear()
+        nav_stub.do_scroll(1, -240)
+        assert len(cap.wheels) == 2
+        assert all(w[2] == 120.0 for w in cap.wheels)
+
+        # 5. WarehouseTransferTask._ctrl_click() sends ControlLeft down/up around click
+        wt_stub = WarehouseTransferTask.__new__(WarehouseTransferTask)
+        wt_clicked: list[Any] = []
+        wt_stub.sleep = lambda _s: None  # type: ignore[assignment]
+        wt_stub.click = lambda box, **kw: wt_clicked.append((box, kw))  # type: ignore[assignment]
+        wt_stub._ctrl_click("item_box")
+        assert wt_clicked and wt_clicked[0][0] == "item_box"
+        assert ("ControlLeft", "down") in cap.keys
+        assert ("ControlLeft", "up") in cap.keys
+        assert cap.keys.index(("ControlLeft", "down")) < cap.keys.index(("ControlLeft", "up"))
+    finally:
+        uninstall_hooks()
+
+    # 6. uninstall_hooks() cleanly restores every rebound symbol
+    assert ef_gw.find_game_hwnd is orig_find_hwnd
+    assert ef_base.find_game_hwnd is orig_find_hwnd
+    assert ef_rt.send_mouse_delta is orig_delta
+    assert ef_rt.smooth_drag is orig_drag
+    assert ef_rt.run_at_window_pos is orig_run_pos
+    assert ef_gf.capture_window_by_screen is orig_cap_scr
+    assert ef_gf.run_at_window_pos is orig_run_pos
+    assert ef_inter.find_game_hwnd is orig_find_hwnd
+    assert ef_inter.active_and_send_mouse_delta is orig_delta
+    assert ef_login.run_at_window_pos is orig_run_pos
+    assert ef_scan.click_down is orig_down
+    assert ef_scan.click_up is orig_up
+
+    # 7. HeadlessRuntime.bootstrap() installs headless hooks BEFORE upstream patches
+    order: list[str] = []
+    monkeypatch.setattr(rt_mod, "install_win32_compat", lambda: order.append("win32_compat"))
+    monkeypatch.setattr(rt_mod, "install_hooks", lambda **_kw: (order.append("hooks"), {"ef_mouse": True})[1])
+    monkeypatch.setattr(rt_mod, "install_non_gui_upstream_patches", lambda: (order.append("upstream_patches"), [])[1])
+    rt = HeadlessRuntime(configs_dir=tmp_path / "cfg_order", logs_dir=tmp_path / "log_order")
+    rt.bootstrap()
+    assert order == ["win32_compat", "hooks", "upstream_patches"]
+
+
+def test_ef_browser_interaction_welink_click_scroll_and_key_timing(monkeypatch):
+    """Verify EfBrowserInteraction enforces Welink movementX/Y pre-move guard,
+    hover/hold timings, incremental +-120px scroll ticks, and key hold mapping.
+    """
+    import asyncio
+
+    from plugins.headless_cloud import browser_interaction as bi_mod
+    from plugins.headless_cloud.browser_interaction import (
+        CLICK_HOVER_SETTLE_SEC,
+        MIN_CLICK_HOLD_SEC,
+        MIN_KEY_HOLD_SEC,
+        SCROLL_MAX_TICKS,
+        SCROLL_TICK_DELTA_PX,
+    )
+
+    events: list[tuple[Any, ...]] = []
+
+    async def _fast_sleep(sec: float) -> None:
+        events.append(("sleep", sec))
+
+    monkeypatch.setattr(bi_mod.asyncio, "sleep", _fast_sleep)
+    monkeypatch.setattr(bi_mod.time, "sleep", lambda _s: None)
+
+    class _FakeMouse:
+        async def move(self, x: float, y: float) -> None:
+            events.append(("move", x, y))
+
+        async def down(self, button: str = "left") -> None:
+            events.append(("down", button))
+
+        async def up(self, button: str = "left") -> None:
+            events.append(("up", button))
+
+        async def wheel(self, dx: float, dy: float) -> None:
+            events.append(("wheel", dx, dy))
+
+    class _FakeKeyboard:
+        async def press(self, key: str, delay: float = 0.0) -> None:
+            events.append(("key_press", key, delay))
+
+        async def down(self, key: str) -> None:
+            events.append(("key_down", key))
+
+        async def up(self, key: str) -> None:
+            events.append(("key_up", key))
+
+    class _FakePage:
+        mouse = _FakeMouse()
+        keyboard = _FakeKeyboard()
+
+    class _LoopCap:
+        width = 1920
+        height = 1080
+        page = _FakePage()
+
+        def run_in_loop(self, coro: Any) -> Any:
+            return asyncio.run(coro)
+
+    inter = EfBrowserInteraction(_LoopCap())
+
+    # 1. First click at (500, 400): pre-move + target move + hover settle + down + hold >= 50ms + up
+    inter.click(500, 400, down_time=0.01)
+    assert events[0] == ("move", 499.0, 399.0)
+    assert events[1] == ("move", 500.0, 400.0)
+    assert events[2] == ("sleep", CLICK_HOVER_SETTLE_SEC)
+    assert events[3] == ("down", "left")
+    assert events[4][0] == "sleep" and events[4][1] >= MIN_CLICK_HOLD_SEC
+    assert events[5] == ("up", "left")
+
+    # 2. Repeated click at exact same (500, 400): MUST pre-move again for Welink movementX/Y guard
+    events.clear()
+    inter.click(500, 400, down_time=0.01)
+    assert events[0] == ("move", 499.0, 399.0)
+    assert events[1] == ("move", 500.0, 400.0)
+
+    # 3. Click at a different coordinate (700, 600): single direct move suffices (non-zero delta from 500,400)
+    events.clear()
+    inter.click(700, 600, down_time=0.01)
+    assert events[0] == ("move", 700.0, 600.0)
+    assert events[1] == ("sleep", CLICK_HOVER_SETTLE_SEC)
+
+    # 4. Scroll down (-3) -> 3 positive +120 deltaY ticks; scroll up (+2) -> 2 negative -120 ticks
+    events.clear()
+    inter.scroll(640, 360, -3)
+    wheels = [e for e in events if e[0] == "wheel"]
+    assert wheels == [("wheel", 0, SCROLL_TICK_DELTA_PX)] * 3
+
+    events.clear()
+    inter.scroll(640, 360, 2)
+    wheels = [e for e in events if e[0] == "wheel"]
+    assert wheels == [("wheel", 0, -SCROLL_TICK_DELTA_PX)] * 2
+    # Same coord scroll must also pre-move
+    assert events[0] == ("move", 639.0, 359.0)
+    assert events[1] == ("move", 640.0, 360.0)
+
+    # 5. Zero scroll is a no-op; huge scroll capped at SCROLL_MAX_TICKS
+    events.clear()
+    inter.scroll(640, 360, 0)
+    assert events == []
+
+    events.clear()
+    inter.scroll(640, 360, -250)
+    wheels = [e for e in events if e[0] == "wheel"]
+    assert len(wheels) == SCROLL_MAX_TICKS
+
+    # 6. send_key enforces minimum hold duration and maps aliases
+    events.clear()
+    inter.send_key("esc", down_time=0.01)
+    assert events == [("key_press", "Escape", MIN_KEY_HOLD_SEC * 1000.0)]
+
+
+
 
 
 

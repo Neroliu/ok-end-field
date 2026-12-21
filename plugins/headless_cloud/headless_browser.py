@@ -1133,7 +1133,7 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
     # ── Remote interaction & DOM inspection helpers (for Web UI, Operator API & KuroCloud) ──
 
     def focus_game_surface(self) -> bool:
-        """Non-destructively focus the active cloud-game <video>/<canvas> element for keyboard input."""
+        """Non-destructively focus the active cloud-game <video>/<canvas> element for keyboard/mouse input."""
         if not self.connected():
             return False
 
@@ -1141,26 +1141,69 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             page = self.page
             if page is None:
                 return False
+            try:
+                await page.bring_to_front()
+            except Exception:
+                pass
             script = """() => {
               try { window.focus(); } catch (e) {}
-              const candidates = Array.from(document.querySelectorAll('video, canvas'));
+              const isLarge = (el) => {
+                if (!el || !el.getBoundingClientRect) return false;
+                const r = el.getBoundingClientRect();
+                return r.width >= 200 && r.height >= 120;
+              };
               let best = null;
-              let bestArea = 0;
-              for (const el of candidates) {
-                const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-                if (!r || r.width < 200 || r.height < 120) continue;
-                const area = r.width * r.height;
-                if (area > bestArea) {
-                  bestArea = area;
-                  best = el;
+              const preferred = document.querySelector(
+                '#game-video #WelinkGameVideo, #gameVideo #WelinkGameVideo, #WelinkGameVideo'
+              );
+              if (isLarge(preferred)) {
+                best = preferred;
+              } else {
+                const candidates = Array.from(document.querySelectorAll('video, canvas'));
+                let bestArea = 0;
+                for (const el of candidates) {
+                  if (!isLarge(el)) continue;
+                  const r = el.getBoundingClientRect();
+                  const area = r.width * r.height;
+                  if (area > bestArea) {
+                    bestArea = area;
+                    best = el;
+                  }
                 }
               }
               if (best) {
                 try {
                   if (!best.hasAttribute('tabindex')) best.setAttribute('tabindex', '-1');
                   best.focus({ preventScroll: true });
-                  return true;
                 } catch (e) {}
+                try {
+                  const r = best.getBoundingClientRect();
+                  const cx = Math.round(r.left + r.width / 2);
+                  const cy = Math.round(r.top + r.height / 2);
+                  const focusEv = typeof FocusEvent === 'function'
+                    ? new FocusEvent('focus', { bubbles: false })
+                    : new Event('focus');
+                  const enterEv = new MouseEvent('mouseenter', {
+                    bubbles: false,
+                    cancelable: false,
+                    view: window,
+                    clientX: cx,
+                    clientY: cy,
+                  });
+                  best.dispatchEvent(focusEv);
+                  best.dispatchEvent(enterEv);
+                  const parent = best.parentElement;
+                  if (parent && (parent.id === 'game-video' || parent.id === 'gameVideo')) {
+                    parent.dispatchEvent(new MouseEvent('mouseenter', {
+                      bubbles: false,
+                      cancelable: false,
+                      view: window,
+                      clientX: cx,
+                      clientY: cy,
+                    }));
+                  }
+                } catch (e) {}
+                return true;
               }
               if (document.body && typeof document.body.focus === 'function') {
                 try { document.body.focus({ preventScroll: true }); } catch (e) {}
@@ -1183,7 +1226,22 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             return False
 
         async def _act() -> bool:
-            await self.page.mouse.click(float(x), float(y), button=button, delay=max(0, int(delay_ms)))
+            fx, fy = float(x), float(y)
+            vw, vh = self._size
+            dx = -1.0 if fx > 0 else 1.0
+            dy = -1.0 if fy > 0 else 1.0
+            pre_x = max(0.0, min(float(vw - 1), fx + dx)) if vw > 1 else max(0.0, fx + dx)
+            pre_y = max(0.0, min(float(vh - 1), fy + dy)) if vh > 1 else max(0.0, fy + dy)
+            mouse = self.page.mouse
+            await mouse.move(pre_x, pre_y)
+            await mouse.move(fx, fy)
+            await asyncio.sleep(0.04)
+            hold_sec = max(0.05, float(max(0, int(delay_ms))) / 1000.0)
+            await mouse.down(button=button)
+            try:
+                await asyncio.sleep(hold_sec)
+            finally:
+                await mouse.up(button=button)
             return True
 
         return bool(self._run_quietly(_act(), timeout=10.0))
@@ -1243,8 +1301,15 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             return False
 
         async def _act() -> bool:
-            if x >= 0 and y >= 0:
-                await self.page.mouse.move(float(x), float(y))
+            fx, fy = float(x), float(y)
+            if fx >= 0 and fy >= 0:
+                vw, vh = self._size
+                dx = -1.0 if fx > 0 else 1.0
+                dy = -1.0 if fy > 0 else 1.0
+                pre_x = max(0.0, min(float(vw - 1), fx + dx)) if vw > 1 else max(0.0, fx + dx)
+                pre_y = max(0.0, min(float(vh - 1), fy + dy)) if vh > 1 else max(0.0, fy + dy)
+                await self.page.mouse.move(pre_x, pre_y)
+                await self.page.mouse.move(fx, fy)
             await self.page.mouse.wheel(float(delta_x), float(delta_y))
             return True
 
@@ -1313,6 +1378,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                             document.pointerLockElement ||
                             document.querySelector('#game-video #WelinkGameVideo') ||
                             document.querySelector('#game-video video') ||
+                            document.querySelector('#gameVideo #WelinkGameVideo') ||
+                            document.querySelector('#gameVideo video') ||
+                            document.querySelector('#WelinkGameVideo') ||
                             document.querySelector('video, canvas') ||
                             document.body ||
                             document;

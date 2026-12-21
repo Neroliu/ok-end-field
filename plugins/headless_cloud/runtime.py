@@ -210,7 +210,6 @@ class HeadlessRuntime:
         """Install Linux Win32/Qt shims (if needed) and zero-invasion runtime hooks."""
         install_win32_compat()
         if not self._hooks_installed:
-            install_non_gui_upstream_patches()
             result = install_hooks(
                 maintenance_checker=self.cloud.check_ingame_ocr_maintenance,
                 on_maintenance=lambda err: self.handle_maintenance(
@@ -223,6 +222,7 @@ class HeadlessRuntime:
                 browser_exit_event=self.exit_event,
                 logs_dir=self.logs_dir,
             )
+            install_non_gui_upstream_patches()
             self._hooks_installed = True
             return result
         return {}
