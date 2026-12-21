@@ -19,6 +19,7 @@ __all__ = [
     "ServerMaintenanceError",
     "CloudLoginRequiredError",
     "CloudPlaytimeExhaustedError",
+    "CloudSessionDisconnectedError",
     "LlmVisionError",
 ]
 
@@ -57,6 +58,14 @@ class CloudPlaytimeExhaustedError(HeadlessCloudError):
     def __init__(self, message: str, cloud_quota: dict | None = None):
         super().__init__(message)
         self.cloud_quota: dict = dict(cloud_quota) if isinstance(cloud_quota, dict) else {}
+
+
+class CloudSessionDisconnectedError(HeadlessCloudError):
+    """Raised when the cloud game session disconnects or is kicked mid-task."""
+
+    def __init__(self, message: str, detail: str = ""):
+        super().__init__(message)
+        self.detail = detail
 
 
 class LlmVisionError(HeadlessCloudError):

@@ -32,6 +32,7 @@ from typing import Any
 from plugins.headless_cloud import (
     CloudLoginRequiredError,
     CloudPlaytimeExhaustedError,
+    CloudSessionDisconnectedError,
     EXIT_CANCELLED,
     EXIT_ERROR,
     EXIT_LOGIN_REQUIRED,
@@ -130,6 +131,8 @@ class LogRingBufferHandler(logging.Handler):
 class HeadlessRuntime:
     """Central runtime facade consumed by both main_headless.py (CLI) and server.py (HTTP)."""
 
+    TASK_HEALTH_CHECK_INTERVAL: float = 4.0
+
     def __init__(
         self,
         settings_path: str | Path | None = None,
@@ -199,10 +202,44 @@ class HeadlessRuntime:
         self._attach_log_buffer()
 
     def _attach_log_buffer(self) -> None:
+        """Re-attach log_buffer and preserve a single console StreamHandler for headless_cloud.* logs.
+
+        ``ok.util.logger.config_logger()`` clears ``logging.getLogger().handlers = []`` when ``OK(...)``
+        initializes. Attaching a tagged console handler to the ``headless_cloud`` parent logger when
+        root has no StreamHandler keeps ``headless_cloud.*`` output visible in ``process.log`` across
+        repeated runs without duplicating ``ok`` log lines.
+        """
         for logger_name in ("", "ok"):
             lg = logging.getLogger(logger_name)
             if self.log_buffer not in lg.handlers:
                 lg.addHandler(self.log_buffer)
+
+        root_logger = logging.getLogger()
+        hc_logger = logging.getLogger("headless_cloud")
+        has_root_stream = any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in root_logger.handlers
+        )
+        tagged_hc_handlers = [h for h in hc_logger.handlers if getattr(h, "_headless_cloud_console", False)]
+        if has_root_stream:
+            for h in tagged_hc_handlers:
+                try:
+                    hc_logger.removeHandler(h)
+                except Exception:
+                    pass
+            return
+
+        has_hc_stream = any(
+            isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)
+            for h in hc_logger.handlers
+        )
+        if not has_hc_stream and sys.stderr is not None:
+            console_handler = logging.StreamHandler(sys.stderr)
+            console_handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+            )
+            setattr(console_handler, "_headless_cloud_console", True)
+            hc_logger.addHandler(console_handler)
 
     # ── Bootstrap & settings ──
 
@@ -515,6 +552,22 @@ class HeadlessRuntime:
         """Release the in-process OK-EF engine (OCR / FeatureSet / TaskExecutor) and trim heap."""
         if self._ok_instance is not None:
             ok_inst = self._ok_instance
+            try:
+                self._stop_ok_executor(force=True)
+            except Exception as e:
+                logger.debug("Error stopping task executor during shutdown_ok: %s", e)
+            executor = getattr(ok_inst, "task_executor", None)
+            exec_thread = getattr(executor, "thread", None) if executor is not None else None
+            if (
+                exec_thread is not None
+                and callable(getattr(exec_thread, "is_alive", None))
+                and exec_thread.is_alive()
+                and threading.current_thread() is not exec_thread
+            ):
+                try:
+                    exec_thread.join(timeout=1.5)
+                except Exception:
+                    pass
             self._ok_instance = None
             try:
                 ok_inst.quit()
@@ -1298,6 +1351,18 @@ class HeadlessRuntime:
             )
             if notify:
                 self.notifier.notify("login_required", "《云·终末地》登录态已过期", str(err), account_tag=tag)
+        except CloudSessionDisconnectedError as err:
+            exit_code = EXIT_ERROR
+            logger.error("Cloud session disconnected; aborting task cleanly: %s", err)
+            self.task_status.update(
+                {
+                    "last_result": "error",
+                    "last_exit_code": EXIT_ERROR,
+                    "last_error": str(err),
+                }
+            )
+            if notify:
+                self.notifier.notify("task_error", "《云·终末地》云游戏会话已断开", str(err), account_tag=tag)
         except Exception as err:
             if self._task_stop_event.is_set() or self.exit_event.is_set():
                 exit_code = EXIT_CANCELLED
@@ -1331,14 +1396,16 @@ class HeadlessRuntime:
                 or self.exit_event.is_set()
                 or self.task_status.get("last_result") == "no_playtime"
             ):
-                try:
-                    self.stop_browser(purpose="task")
-                except Exception as e:
-                    logger.warning("Post-task stop_browser error: %s", e)
+                # Stop OK/TaskExecutor BEFORE closing browser & clearing dm.capture_method so
+                # background trigger tasks (e.g. AutoInteractionTask) never hit NoneType.height.
                 try:
                     self.shutdown_ok()
                 except Exception as e:
                     logger.warning("Post-task shutdown_ok error: %s", e)
+                try:
+                    self.stop_browser(purpose="task")
+                except Exception as e:
+                    logger.warning("Post-task stop_browser error: %s", e)
             if is_current_worker:
                 self.task_status.update(
                     {
@@ -1390,18 +1457,55 @@ class HeadlessRuntime:
                 raise RuntimeError(f"{base_msg}: {detail}" if detail else base_msg)
 
             executor = ok_inst.task_executor
+            disconnect_error: CloudSessionDisconnectedError | None = None
+            health_interval = max(0.05, float(getattr(self, "TASK_HEALTH_CHECK_INTERVAL", 4.0) or 4.0))
+            next_health_check = time.monotonic() + health_interval
+            health_fn = getattr(self.cloud, "check_runtime_session_health", None)
             while not self.exit_event.is_set() and not self._task_stop_event.is_set():
                 if self.cloud.state == "maintenance":
                     break
                 if not getattr(task_obj, "enabled", False) and getattr(executor, "current_task", None) is not task_obj:
                     break
-                time.sleep(0.5)
+                now_mono = time.monotonic()
+                if callable(health_fn) and now_mono >= next_health_check:
+                    next_health_check = now_mono + health_interval
+                    try:
+                        health = health_fn()
+                    except Exception as health_err:
+                        logger.debug("In-task cloud health check failed: %s", health_err)
+                        health = None
+                    if isinstance(health, dict) and health.get("healthy") is False:
+                        kind = str(health.get("kind") or "")
+                        if kind == "maintenance" or self.cloud.state == "maintenance":
+                            break
+                        reason = str(health.get("reason") or "云游戏会话已断开")
+                        marker = str(health.get("marker") or "")
+                        logger.error(
+                            "Cloud session unhealthy during task %s (kind=%s, marker=%r): %s; stopping executor.",
+                            getattr(task_obj, "name", task_selector),
+                            kind,
+                            marker,
+                            reason,
+                        )
+                        disconnect_error = CloudSessionDisconnectedError(reason, detail=marker)
+                        self._stop_ok_executor(force=True)
+                        stop_wait_until = time.monotonic() + 1.5
+                        while (
+                            time.monotonic() < stop_wait_until
+                            and getattr(executor, "current_task", None) is task_obj
+                        ):
+                            time.sleep(0.05)
+                        break
+                time.sleep(min(0.5, health_interval))
         finally:
             if wrapped_run:
                 try:
                     setattr(task_obj, "run", orig_run)
                 except Exception:
                     pass
+
+        if disconnect_error is not None and not self._task_stop_event.is_set() and not self.exit_event.is_set():
+            raise disconnect_error
 
         if captured_error and not self._task_stop_event.is_set() and not self.exit_event.is_set():
             err = captured_error[0]
@@ -1427,26 +1531,26 @@ class HeadlessRuntime:
             if worker_thread.is_alive():
                 logger.warning("In-process OK-EF task worker still alive after %.1fs; forcing browser/OK teardown.", first_wait)
                 try:
-                    self.stop_browser(purpose="task")
-                except Exception as e:
-                    logger.debug("Forced stop_browser during stop_tasks failed: %s", e)
-                try:
                     self.shutdown_ok()
                 except Exception as e:
                     logger.debug("Forced shutdown_ok during stop_tasks failed: %s", e)
+                try:
+                    self.stop_browser(purpose="task")
+                except Exception as e:
+                    logger.debug("Forced stop_browser during stop_tasks failed: %s", e)
                 rem = max(0.0, total_join - first_wait)
                 if rem > 0:
                     worker_thread.join(timeout=rem)
-        if self._browser_capture is not None:
-            try:
-                self.stop_browser(purpose="task")
-            except Exception as e:
-                logger.debug("Post-stop stop_browser failed: %s", e)
         if self._ok_instance is not None:
             try:
                 self.shutdown_ok()
             except Exception as e:
                 logger.debug("Post-stop shutdown_ok failed: %s", e)
+        if self._browser_capture is not None:
+            try:
+                self.stop_browser(purpose="task")
+            except Exception as e:
+                logger.debug("Post-stop stop_browser failed: %s", e)
         with self._task_lock:
             if (
                 worker_thread is not None
@@ -1667,8 +1771,8 @@ class HeadlessRuntime:
         logger.info("Shutting down HeadlessRuntime...")
         self.exit_event.set()
         self.stop_tasks()
-        self.stop_browser()
         self.shutdown_ok()
+        self.stop_browser()
         if self._hooks_installed:
             uninstall_hooks()
             self._hooks_installed = False

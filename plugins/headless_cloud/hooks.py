@@ -22,6 +22,12 @@ _ORIGINALS: dict[tuple[Any, str], Any] = {}
 _ACTIVE = False
 _ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
 
+# Narrow grayscale fallback bounds for tiny icons (e.g. 17x13 fL.give_gift) whose
+# 4:2:0 WebRTC chroma subsampling degrades BGR TM_CCOEFF_NORMED from ~0.82 to ~0.78.
+TINY_CHROMA_FALLBACK_MAX_DIM = 24
+TINY_CHROMA_FALLBACK_MIN_GRAY_THRESHOLD = 0.81
+TINY_CHROMA_FALLBACK_MAX_ORIG_THRESHOLD = 0.85
+
 
 def _mark_hook(replacement: Any, original: Any) -> Any:
     """Tag a hook wrapper with its true underlying original for safe re-patching & restoration."""
@@ -743,6 +749,131 @@ def install_hooks(
         except Exception as e:
             logger.debug("Skipping FindFeature LLM fallback hook: %s", e)
             installed["llm_wait_feature"] = False
+
+    # 8. Tiny chroma-sensitive icon grayscale fallback on FeatureSet.find_one_feature
+    #    WebRTC 4:2:0 chroma subsampling blurs color channels on tiny icons (<= 24px, e.g.
+    #    17x13 give_gift yellow checkmark on dark gray), dropping BGR correlation below 0.80
+    #    while luma/grayscale remains > 0.81. Only activates when BGR returns [] under
+    #    active headless cloud capture with default TM_CCOEFF_NORMED and no Canny/processor.
+    try:
+        import cv2
+        from ok.feature.FeatureSet import FeatureSet
+
+        orig_find_one_feature = _get_original(FeatureSet, "find_one_feature")
+
+        def _chroma_resilient_find_one_feature(
+            self_fs: Any,
+            mat: Any,
+            category_name: Any,
+            horizontal_variance: float = 0,
+            vertical_variance: float = 0,
+            threshold: float = 0,
+            use_gray_scale: bool = False,
+            x: float = -1,
+            y: float = -1,
+            to_x: float = -1,
+            to_y: float = -1,
+            width: float = -1,
+            height: float = -1,
+            box: Any = None,
+            canny_lower: int = 0,
+            canny_higher: int = 0,
+            frame_processor: Any = None,
+            template: Any = None,
+            mask_function: Any = None,
+            match_method: int = cv2.TM_CCOEFF_NORMED,
+            screenshot: bool = False,
+            limit: int = 0,
+            target_height: int = 0,
+        ) -> Any:
+            boxes = orig_find_one_feature(
+                self_fs,
+                mat,
+                category_name,
+                horizontal_variance=horizontal_variance,
+                vertical_variance=vertical_variance,
+                threshold=threshold,
+                use_gray_scale=use_gray_scale,
+                x=x,
+                y=y,
+                to_x=to_x,
+                to_y=to_y,
+                width=width,
+                height=height,
+                box=box,
+                canny_lower=canny_lower,
+                canny_higher=canny_higher,
+                frame_processor=frame_processor,
+                template=template,
+                mask_function=mask_function,
+                match_method=match_method,
+                screenshot=screenshot,
+                limit=limit,
+                target_height=target_height,
+            )
+            if (
+                boxes
+                or use_gray_scale
+                or canny_lower != 0
+                or canny_higher != 0
+                or frame_processor is not None
+                or match_method != cv2.TM_CCOEFF_NORMED
+                or mat is None
+                or getattr(mat, "ndim", 0) != 3
+            ):
+                return boxes
+
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return boxes
+
+            tpl = template
+            if tpl is None:
+                feat = getattr(self_fs, "feature_dict", {}).get(category_name)
+                tpl = getattr(feat, "mat", None) if feat is not None else None
+            if (
+                tpl is None
+                or getattr(tpl, "ndim", 0) != 3
+                or max(int(tpl.shape[0]), int(tpl.shape[1])) > TINY_CHROMA_FALLBACK_MAX_DIM
+            ):
+                return boxes
+
+            eff_threshold = float(threshold or getattr(self_fs, "default_threshold", 0.8) or 0.8)
+            if eff_threshold > TINY_CHROMA_FALLBACK_MAX_ORIG_THRESHOLD:
+                return boxes
+
+            gray_threshold = max(eff_threshold, TINY_CHROMA_FALLBACK_MIN_GRAY_THRESHOLD)
+            return orig_find_one_feature(
+                self_fs,
+                mat,
+                category_name,
+                horizontal_variance=horizontal_variance,
+                vertical_variance=vertical_variance,
+                threshold=gray_threshold,
+                use_gray_scale=True,
+                x=x,
+                y=y,
+                to_x=to_x,
+                to_y=to_y,
+                width=width,
+                height=height,
+                box=box,
+                canny_lower=canny_lower,
+                canny_higher=canny_higher,
+                frame_processor=frame_processor,
+                template=template,
+                mask_function=mask_function,
+                match_method=match_method,
+                screenshot=screenshot,
+                limit=limit,
+                target_height=target_height,
+            )
+
+        _patch(FeatureSet, "find_one_feature", _chroma_resilient_find_one_feature)
+        installed["tiny_chroma_gray_fallback"] = True
+    except Exception as e:
+        logger.debug("Skipping FeatureSet tiny chroma grayscale fallback hook: %s", e)
+        installed["tiny_chroma_gray_fallback"] = False
 
     _ACTIVE = True
     return installed

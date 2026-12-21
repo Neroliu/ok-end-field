@@ -45,10 +45,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
-# Install cross-platform headless dependencies + ok-script==2.0.22 without Windows/Qt GUI packages
+# Install cross-platform headless dependencies + ok-script==3.0.18 without Windows/Qt GUI packages
 COPY plugins/headless_cloud/requirements.txt /tmp/requirements-headless.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-headless.txt \
-    && pip install --no-cache-dir --no-deps ok-script==2.0.22 \
+    && pip install --no-cache-dir --no-deps ok-script==3.0.18 \
     && rm -f /tmp/requirements-headless.txt
 
 # Copy repository source, assets (including nav-grid-data), icons, i18n, and headless plugin

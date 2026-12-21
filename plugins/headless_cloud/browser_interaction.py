@@ -17,6 +17,8 @@ SCROLL_HOVER_SETTLE_SEC = 0.02
 SCROLL_TICK_DELTA_PX = 120
 SCROLL_TICK_DELAY_SEC = 0.012
 SCROLL_MAX_TICKS = 80
+SLOW_INPUT_WARN_THRESHOLD_SEC = 1.5
+SLOW_INPUT_WARN_COOLDOWN_SEC = 10.0
 
 try:
     from ok.device.interaction_methods.browser import BrowserInteraction as _OkBrowserInteraction
@@ -58,6 +60,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
         self._mouse_button_down = False
         self._pointer_initialized = False
         self._last_pointer_pos: tuple[float, float] | None = None
+        self._last_slow_input_warn_at: float = 0.0
         # Extra key aliases used by ok-end-field tasks (e.g. EfInteraction._convert_key)
         extra_map = {
             "escape": "Escape",
@@ -111,6 +114,29 @@ class EfBrowserInteraction(_OkBrowserInteraction):
     def send(self, msg: Any, wparam: Any, lparam: Any) -> None:
         pass
 
+    def _run_action(self, action_coro: Any, *, op_name: str = "input") -> Any:
+        begin_fn = getattr(self.capture, "begin_input_action", None)
+        end_fn = getattr(self.capture, "end_input_action", None)
+        if callable(begin_fn):
+            begin_fn()
+        t0 = time.monotonic()
+        try:
+            return super()._run_action(action_coro)
+        finally:
+            if callable(end_fn):
+                end_fn()
+            elapsed = time.monotonic() - t0
+            if elapsed >= SLOW_INPUT_WARN_THRESHOLD_SEC:
+                now = time.monotonic()
+                if now - self._last_slow_input_warn_at >= SLOW_INPUT_WARN_COOLDOWN_SEC:
+                    self._last_slow_input_warn_at = now
+                    logger.warning(
+                        "Slow headless browser %s took %.2fs (threshold=%.1fs)",
+                        op_name,
+                        elapsed,
+                        SLOW_INPUT_WARN_THRESHOLD_SEC,
+                    )
+
     def _normalize_key(self, key: Any) -> str:
         k = str(key).lower()
         return "esc" if k in ("esc", "escape") else k
@@ -155,7 +181,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.press(mapped_key, delay=hold_sec * 1000.0)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key({key})")
 
     def send_key_down(self, key: Any, activate: bool = True, foreground: bool = False) -> bool:
         mapped_key = self._map_key(key)
@@ -163,7 +189,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.down(mapped_key)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key_down({key})")
         norm = self._normalize_key(key)
         self._pressed_keys[norm] = self._pressed_keys.get(norm, 0) + 1
         return True
@@ -179,14 +205,14 @@ class EfBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.keyboard.up(mapped_key)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"send_key_up({key})")
 
     def move(self, x: int, y: int) -> None:
         async def _act() -> None:
             await self._move_with_delta(x, y)
             self._pointer_initialized = True
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"move({x},{y})")
 
     def scroll(self, x: int, y: int, scroll_amount: int) -> None:
         raw_amount = int(scroll_amount)
@@ -209,7 +235,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
                 if idx + 1 < ticks:
                     await asyncio.sleep(SCROLL_TICK_DELAY_SEC)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"scroll({x},{y},{raw_amount})")
         time.sleep(0.02)
 
     def mouse_down(self, x: int = -1, y: int = -1, name: Any = None, key: str = "left") -> None:
@@ -224,7 +250,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
                 await self._ensure_pointer_inside_surface()
             await self.capture.page.mouse.down(button=button)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"mouse_down({x},{y},{button})")
         self._mouse_button_down = True
 
     def mouse_up(self, name: Any = None, key: str = "left") -> None:
@@ -236,7 +262,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
         async def _act() -> None:
             await self.capture.page.mouse.up(button=button)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"mouse_up({button})")
         self._mouse_button_down = False
 
     def click(
@@ -266,7 +292,7 @@ class EfBrowserInteraction(_OkBrowserInteraction):
             finally:
                 await mouse.up(button=button)
 
-        self._run_action(_act())
+        self._run_action(_act(), op_name=f"click({x},{y},{button})")
 
     def send_mouse_delta(self, dx: int, dy: int, *, steps: int = 5, delay: float = 0.005) -> bool:
         if hasattr(self.capture, "remote_mouse_delta"):

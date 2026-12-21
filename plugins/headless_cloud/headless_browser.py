@@ -25,10 +25,31 @@ from urllib.parse import urlsplit
 logger = logging.getLogger("headless_cloud.browser")
 
 TAP_CHECK_INTERVAL = 1.0
+TAP_CHECK_INTERVAL_CONNECTED = 5.0
+WEBRTC_MAX_CONSECUTIVE_NO_FRAME = 15
 SCREENSHOT_TIMEOUT_MS = 5000
 FRAME_SOURCE_TIMEOUT = 12.0
 TAP_RETRY_AFTER_FAILURE = 30.0
+DEFAULT_MAX_CAPTURE_FPS = 12.0
+INPUT_PRIORITY_WAIT_SEC = 0.08
 DEFAULT_PERSISTENT_COOKIE_TTL_SECONDS = 30 * 24 * 3600
+
+
+def _resolve_max_capture_fps(cfg: dict[str, Any] | None = None) -> float:
+    raw: Any = None
+    if isinstance(cfg, dict) and "max_capture_fps" in cfg and cfg["max_capture_fps"] is not None:
+        raw = cfg["max_capture_fps"]
+    elif "OKEF_MAX_CAPTURE_FPS" in os.environ:
+        raw = os.environ["OKEF_MAX_CAPTURE_FPS"]
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_MAX_CAPTURE_FPS
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CAPTURE_FPS
+    if val <= 0:
+        return 0.0
+    return max(1.0, min(60.0, val))
 HYPERGRYPH_COOKIE_DOMAIN_SUFFIXES = (
     "hypergryph.com",
     "gryphline.com",
@@ -167,6 +188,313 @@ BLOCK_POINTER_LOCK_JS = """() => {
   }
   return true;
 }"""
+
+# WebRTC frame binary protocol (matches ok.device.capture_methods.browser_webrtc 80-byte header).
+# header[11] (bytes 44..47) is unused padding in ok-script and carries our colorSpace flags:
+#   bits 0..3: matrix (0=unspecified/legacy, 1=bt709, 2=bt601, 3=rgb/bgra)
+#   bit  4   : fullRange (1=full [0..255], 0=limited/TV [16..235])
+WEBRTC_MAGIC = 0x4F4B5450
+WEBRTC_HEADER_SIZE = 80
+WEBRTC_STATUS_FRAME = 1
+WEBRTC_STATUS_NO_FRAME = 2
+WEBRTC_STATUS_ENDED = 3
+WEBRTC_FORMAT_BGRA = 1
+WEBRTC_FORMAT_I420 = 2
+WEBRTC_FORMAT_NV12 = 3
+
+CS_MATRIX_UNSPECIFIED = 0
+CS_MATRIX_BT709 = 1
+CS_MATRIX_BT601 = 2
+CS_MATRIX_RGB = 3
+CS_FLAG_FULL_RANGE = 0x10
+
+WEBRTC_COLOR_AWARE_TAP_JS = r"""async ({wsUrl}) => {
+  const liveTrack = (s) => s instanceof MediaStream ?
+    s.getVideoTracks().find(t => t.readyState === 'live') : undefined;
+  const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  const unwrapPc = (raw) => (raw && typeof raw.deref === 'function') ? raw.deref() : raw;
+  const pick = () => {
+    let best = null, bestArea = 0;
+    for (const v of document.querySelectorAll('video')) {
+      const source = liveTrack(v.srcObject);
+      if (!source || !v.videoWidth || area(v) <= bestArea) continue;
+      bestArea = area(v);
+      best = {source, video: v, element: v};
+    }
+    if (best) return best;
+    const connections = window.__okPeerConnections || [];
+    let source = null, pixels = -1;
+    for (let i = connections.length - 1; i >= 0; i--) {
+      const pc = unwrapPc(connections[i]);
+      if (!pc || pc.signalingState === 'closed') { connections.splice(i, 1); continue; }
+      for (const r of pc.getReceivers()) {
+        const t = r.track;
+        if (!t || t.kind !== 'video' || t.readyState !== 'live' || t.muted) continue;
+        const s = t.getSettings();
+        if ((s.width || 0) * (s.height || 0) > pixels) { pixels = (s.width || 0) * (s.height || 0); source = t; }
+      }
+    }
+    if (!source) return null;
+    let element = null;
+    bestArea = 0;
+    for (const el of document.querySelectorAll('canvas, video')) {
+      if (area(el) > bestArea) { bestArea = area(el); element = el; }
+    }
+    return {source, video: null, element};
+  };
+  const old = window.__okWebRtcTap;
+  const current = pick();
+  if (old) {
+    if (old.colorAware && old.wsUrl === wsUrl && old.ws.readyState === WebSocket.OPEN && !old.ended && current &&
+        current.source === old.source && current.element === old.element) {
+      return {status: 'ok', videoColorSpace: old.videoColorSpace || null};
+    }
+    old.close();
+  }
+  if (!current) return {status: 'no-video', videoColorSpace: null};
+  const {source, video, element} = current;
+  const track = source.clone();
+  const reader = new MediaStreamTrackProcessor({track}).readable.getReader();
+  const tap = {wsUrl, source, video, element, latest: null, ended: false, colorAware: true, videoColorSpace: null};
+  let cachedRect = null;
+  let cachedRectAt = 0;
+  let pooledBuf = null;
+  const onResize = () => { cachedRect = null; cachedRectAt = 0; };
+  try { window.addEventListener('resize', onResize, {passive: true}); } catch (e) {}
+  tap.close = () => {
+    tap.ended = true;
+    try { window.removeEventListener('resize', onResize); } catch (e) {}
+    try { reader.cancel(); } catch (e) {}
+    track.stop();
+    if (tap.latest) { tap.latest.close(); tap.latest = null; }
+    pooledBuf = null;
+    try { tap.ws.close(); } catch (e) {}
+  };
+  const recordColorSpace = (f) => {
+    if (!f) return;
+    const cs = f.colorSpace || {};
+    const vr = f.visibleRect || {};
+    tap.videoColorSpace = {
+      format: f.format || null,
+      primaries: cs.primaries || null,
+      transfer: cs.transfer || null,
+      matrix: cs.matrix || null,
+      fullRange: typeof cs.fullRange === 'boolean' ? cs.fullRange : null,
+      width: vr.width || f.codedWidth || 0,
+      height: vr.height || f.codedHeight || 0,
+    };
+  };
+  (async () => {
+    try {
+      for (;;) {
+        const {value, done} = await reader.read();
+        if (done) break;
+        if (!tap.videoColorSpace) recordColorSpace(value);
+        if (tap.latest) tap.latest.close();
+        tap.latest = value;
+      }
+    } catch (e) {}
+    tap.ended = true;
+  })();
+  const contentRect = () => {
+    const now = performance.now();
+    if (cachedRect && (now - cachedRectAt) < 2000) {
+      return cachedRect;
+    }
+    const r = element ? element.getBoundingClientRect() :
+      {left: 0, top: 0, width: window.innerWidth, height: window.innerHeight};
+    const vw = video ? video.videoWidth : 0, vh = video ? video.videoHeight : 0;
+    let fit = video ? getComputedStyle(video).objectFit : 'fill';
+    let w = r.width, h = r.height;
+    if (fit === 'scale-down') fit = (vw <= r.width && vh <= r.height) ? 'none' : 'contain';
+    if (vw && vh && fit !== 'fill') {
+      const s = fit === 'none' ? 1 : (fit === 'cover' ? Math.max : Math.min)(r.width / vw, r.height / vh);
+      w = vw * s; h = vh * s;
+    }
+    cachedRect = [r.left + (r.width - w) / 2, r.top + (r.height - h) / 2, w, h, r.left, r.top, r.width, r.height];
+    cachedRectAt = now;
+    return cachedRect;
+  };
+  const FORMATS = {BGRA: 1, BGRX: 1, I420: 2, NV12: 3};
+  const encodeColorSpace = (f, useNative) => {
+    if (!useNative) return 3;
+    const cs = f.colorSpace || {};
+    const m = cs.matrix || null;
+    const vr = f.visibleRect || {};
+    const vw = vr.width || f.codedWidth || 0;
+    const vh = vr.height || f.codedHeight || 0;
+    let matrixCode = 0;
+    if (m === 'bt709' || (!m && (vw >= 1280 || vh >= 720))) {
+      matrixCode = 1;
+    } else if (m === 'smpte170m' || m === 'bt470bg' || m === 'fcc') {
+      matrixCode = 2;
+    } else if (m === 'rgb') {
+      matrixCode = 3;
+    }
+    const fullBit = cs.fullRange === true ? 0x10 : 0;
+    return matrixCode | fullBit;
+  };
+  const reply = (status) => {
+    const buf = new ArrayBuffer(80);
+    new Uint32Array(buf, 0, 2).set([0x4f4b5450, status]);
+    tap.ws.send(buf);
+  };
+  tap.ws = new WebSocket(wsUrl);
+  tap.ws.binaryType = 'arraybuffer';
+  tap.ws.onmessage = async () => {
+    if (tap.ended) return reply(3);
+    if (!tap.latest) return reply(2);
+    const f = tap.latest.clone();
+    try {
+      recordColorSpace(f);
+      const cs = f.colorSpace || {};
+      const m = cs.matrix || null;
+      const supportedMatrix = !m || m === 'bt709' || m === 'smpte170m' || m === 'bt470bg' || m === 'fcc';
+      const nativeFormat = (f.format === 'I420' || f.format === 'NV12') && supportedMatrix;
+      const opts = nativeFormat ? {} : {format: 'BGRA'};
+      const totalSize = 80 + f.allocationSize(opts);
+      if (!pooledBuf || pooledBuf.byteLength !== totalSize) {
+        pooledBuf = new ArrayBuffer(totalSize);
+      }
+      const buf = pooledBuf;
+      const layout = await f.copyTo(new Uint8Array(buf, 80), opts);
+      const header = new Uint32Array(buf, 0, 12);
+      header.set([0x4f4b5450, 1, f.visibleRect.width, f.visibleRect.height,
+                  FORMATS[nativeFormat ? f.format : 'BGRA']]);
+      layout.forEach((p, i) => { header[5 + i * 2] = p.offset; header[6 + i * 2] = p.stride; });
+      header[11] = encodeColorSpace(f, nativeFormat);
+      new Float32Array(buf, 48, 8).set(contentRect());
+      tap.ws.send(buf);
+    } catch (e) {
+      reply(2);
+    } finally {
+      f.close();
+    }
+  };
+  tap.ws.onclose = () => { tap.ended = true; };
+  const opened = await new Promise(resolve => {
+    tap.ws.onopen = () => resolve(true);
+    tap.ws.onerror = () => resolve(false);
+    setTimeout(() => resolve(false), 3000);
+  });
+  if (!opened) { tap.close(); return {status: 'ws-failed', videoColorSpace: null}; }
+  window.__okWebRtcTap = tap;
+  return {status: 'ok', videoColorSpace: tap.videoColorSpace || null};
+}"""
+
+# Exact ITU-R YUV -> BGR 3x4 affine matrices for cv2.transform(yuv3_uint8, M) -> bgr_uint8.
+_YUV2BGR_MATRICES: dict[tuple[int, bool], Any] | None = None
+
+
+def _get_yuv2bgr_matrix(matrix_code: int, full_range: bool) -> Any | None:
+    global _YUV2BGR_MATRICES
+    if _YUV2BGR_MATRICES is None:
+        import numpy as np
+
+        sy_lim = 255.0 / 219.0
+        sc_lim = 255.0 / 224.0
+        # BT.709 (Kr=0.2126, Kb=0.0722, Kg=0.7152)
+        b_u_709, g_u_709, g_v_709, r_v_709 = 1.8556, -0.18732427, -0.46812427, 1.5748
+        # BT.601 (Kr=0.299, Kb=0.114, Kg=0.587)
+        b_u_601, g_u_601, g_v_601, r_v_601 = 1.772, -0.34413629, -0.71413629, 1.402
+
+        def _mat(sy: float, y_off: float, sc: float, bu: float, gu: float, gv: float, rv: float) -> Any:
+            return np.array(
+                [
+                    [sy, sc * bu, 0.0, sy * (-y_off) + sc * bu * (-128.0)],
+                    [sy, sc * gu, sc * gv, sy * (-y_off) + sc * (gu + gv) * (-128.0)],
+                    [sy, 0.0, sc * rv, sy * (-y_off) + sc * rv * (-128.0)],
+                ],
+                dtype=np.float32,
+            )
+
+        _YUV2BGR_MATRICES = {
+            (CS_MATRIX_BT709, False): _mat(sy_lim, 16.0, sc_lim, b_u_709, g_u_709, g_v_709, r_v_709),
+            (CS_MATRIX_BT709, True): _mat(1.0, 0.0, 1.0, b_u_709, g_u_709, g_v_709, r_v_709),
+            (CS_MATRIX_BT601, True): _mat(1.0, 0.0, 1.0, b_u_601, g_u_601, g_v_601, r_v_601),
+        }
+    return _YUV2BGR_MATRICES.get((matrix_code, full_range))
+
+
+def decode_webrtc_frame_bgr(
+    message: bytes | bytearray | memoryview,
+    w: int,
+    h: int,
+    fmt: int,
+    offsets: list[int],
+    strides: list[int],
+    cs_flags: int = 0,
+) -> Any:
+    """Decode a WebRTC VideoFrame binary payload to BGR uint8 with color-space accuracy."""
+    import cv2
+    import numpy as np
+
+    def plane(i: int, rows: int, row_bytes: int) -> Any:
+        return np.frombuffer(message, np.uint8, rows * strides[i], offsets[i]).reshape(rows, strides[i])[:, :row_bytes]
+
+    if fmt == WEBRTC_FORMAT_BGRA:
+        return cv2.cvtColor(plane(0, h, w * 4).reshape(h, w, 4), cv2.COLOR_BGRA2BGR)
+
+    matrix_code = int(cs_flags) & 0x0F
+    full_range = bool(int(cs_flags) & CS_FLAG_FULL_RANGE)
+    custom_mat = _get_yuv2bgr_matrix(matrix_code, full_range)
+
+    if fmt == WEBRTC_FORMAT_I420:
+        cw, ch = (w + 1) // 2, (h + 1) // 2
+        h2, w2 = (h // 2) * 2, (w // 2) * 2
+        if custom_mat is not None and h2 > 0 and w2 > 0:
+            y = np.ascontiguousarray(plane(0, h2, w2))
+            u_small = np.ascontiguousarray(plane(1, ch, cw))[: h2 // 2, : w2 // 2]
+            v_small = np.ascontiguousarray(plane(2, ch, cw))[: h2 // 2, : w2 // 2]
+            u_up = cv2.resize(u_small, (w2, h2), interpolation=cv2.INTER_NEAREST)
+            v_up = cv2.resize(v_small, (w2, h2), interpolation=cv2.INTER_NEAREST)
+            return cv2.transform(cv2.merge((y, u_up, v_up)), custom_mat)
+        if (
+            w % 2 == 0
+            and h % 2 == 0
+            and strides == [w, cw, cw]
+            and offsets[1] == offsets[0] + w * h
+            and offsets[2] == offsets[1] + cw * ch
+        ):
+            yuv = np.frombuffer(message, np.uint8, w * h * 3 // 2, offsets[0]).reshape(h * 3 // 2, w)
+        else:
+            u = np.ascontiguousarray(plane(1, ch, cw))[: h // 2, : w // 2]
+            v = np.ascontiguousarray(plane(2, ch, cw))[: h // 2, : w // 2]
+            yuv = np.concatenate([plane(0, h2, w2), u.reshape(-1, w2), v.reshape(-1, w2)])
+        return cv2.cvtColor(yuv, cv2.COLOR_YUV2BGR_I420)
+
+    if fmt == WEBRTC_FORMAT_NV12:
+        h2, w2 = (h // 2) * 2, (w // 2) * 2
+        y = np.ascontiguousarray(plane(0, h2, w2))
+        uv = np.ascontiguousarray(plane(1, h2 // 2, w2)).reshape(h2 // 2, w2 // 2, 2)
+        if custom_mat is not None and h2 > 0 and w2 > 0:
+            u_up = cv2.resize(uv[:, :, 0], (w2, h2), interpolation=cv2.INTER_NEAREST)
+            v_up = cv2.resize(uv[:, :, 1], (w2, h2), interpolation=cv2.INTER_NEAREST)
+            return cv2.transform(cv2.merge((y, u_up, v_up)), custom_mat)
+        return cv2.cvtColorTwoPlane(y, uv, cv2.COLOR_YUV2BGR_NV12)
+
+    raise ValueError(f"unsupported WebRTC frame format {fmt}")
+
+
+def parse_webrtc_message(message: bytes | bytearray | memoryview) -> tuple[int, Any, Any, Any, int]:
+    """Return (status, frame_bgr, content_rect, element_rect, cs_flags) from a tap message."""
+    import numpy as np
+
+    if len(message) < WEBRTC_HEADER_SIZE:
+        return WEBRTC_STATUS_NO_FRAME, None, None, None, 0
+    header = np.frombuffer(message, np.uint32, 12)
+    if int(header[0]) != WEBRTC_MAGIC:
+        return WEBRTC_STATUS_NO_FRAME, None, None, None, 0
+    status = int(header[1])
+    if status != WEBRTC_STATUS_FRAME:
+        return status, None, None, None, 0
+    w, h, fmt = int(header[2]), int(header[3]), int(header[4])
+    offsets = [int(header[5 + i * 2]) + WEBRTC_HEADER_SIZE for i in range(3)]
+    strides = [int(header[6 + i * 2]) for i in range(3)]
+    cs_flags = int(header[11])
+    rects = np.frombuffer(message, np.float32, 8, 48)
+    frame = decode_webrtc_frame_bgr(message, w, h, fmt, offsets, strides, cs_flags=cs_flags)
+    return status, frame, tuple(rects[:4]), tuple(rects[4:]), cs_flags
 
 try:
     from ok.device.capture_methods.base import BaseCaptureMethod as _OkBaseCaptureMethod
@@ -365,10 +693,21 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self._webrtc = None
         self._tap_offset = (0.0, 0.0)
         self._next_tap_check = 0.0
+        self._tap_installed = False
+        self._webrtc_no_frame_count = 0
         self._frame_source: str | None = None
+        self._video_color_space: dict[str, Any] | None = None
+        self._logged_video_cs_sig: str | None = None
         self._frame_lock = threading.Lock()
         self._loopback_origins: set[str] = set()
         self._last_http_error: tuple[int, str, float] | None = None
+        self._max_capture_fps: float = _resolve_max_capture_fps(self.config)
+        self._last_frame_ts: float = 0.0
+        self._input_active_lock = threading.Lock()
+        self._input_active_count: int = 0
+        self._input_seq: int = 0
+        self._input_idle_event = threading.Event()
+        self._input_idle_event.set()
 
         # Win32-compat attributes expected by some ok-script helpers
         self.hwnd = 0
@@ -418,6 +757,36 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         except Exception as e:
             logger.debug("Playwright background call failed: %s", e)
             return None
+
+    def begin_input_action(self) -> None:
+        """Signal that a browser input action is executing so frame capture yields priority."""
+        lock = getattr(self, "_input_active_lock", None)
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if lock is not None:
+            with lock:
+                self._input_active_count = int(getattr(self, "_input_active_count", 0) or 0) + 1
+                if idle_ev is not None:
+                    idle_ev.clear()
+        elif idle_ev is not None:
+            idle_ev.clear()
+
+    def end_input_action(self) -> None:
+        """Release input priority and invalidate capture throttle so next_frame() is immediate."""
+        lock = getattr(self, "_input_active_lock", None)
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if lock is not None:
+            with lock:
+                cnt = max(0, int(getattr(self, "_input_active_count", 0) or 0) - 1)
+                self._input_active_count = cnt
+                if cnt == 0 and idle_ev is not None:
+                    idle_ev.set()
+        elif idle_ev is not None:
+            idle_ev.set()
+        self._input_seq = int(getattr(self, "_input_seq", 0) or 0) + 1
+        self._last_frame_ts = 0.0
+
+    def invalidate_capture_throttle(self) -> None:
+        self._last_frame_ts = 0.0
 
     def get_abs_cords(self, x: int, y: int) -> tuple[int, int]:
         return int(x), int(y)
@@ -772,8 +1141,9 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                             await asyncio.wait_for(
                                 old_page.evaluate(
                                     "() => { try { window.onbeforeunload = null; } catch (e) {} "
-                                    "try { for (const pc of (window.__okPeerConnections || [])) { "
-                                    "try { pc.close(); } catch (e) {} } } catch (e) {} }"
+                                    "try { for (const raw of (window.__okPeerConnections || [])) { "
+                                    "const pc = (raw && typeof raw.deref === 'function') ? raw.deref() : raw; "
+                                    "if (pc) { try { pc.close(); } catch (e) {} } } } catch (e) {} }"
                                 ),
                                 timeout=1.5,
                             )
@@ -877,6 +1247,11 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
         self.playwright = None
         self._owns_context = False
         self._frame_source = None
+        self._video_color_space = None
+        self._logged_video_cs_sig = None
+        self._tap_installed = False
+        self._webrtc_no_frame_count = 0
+        self._last_frame_ts = 0.0
 
     # ── Frame capture (OK-EF BaseCaptureMethod interface) ──
 
@@ -910,23 +1285,81 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
             logger.info("HeadlessBrowserCaptureMethod capturing from %s", source)
             self._frame_source = source
 
+    @property
+    def video_color_space(self) -> dict[str, Any] | None:
+        return dict(self._video_color_space) if isinstance(self._video_color_space, dict) else None
+
+    def _record_video_color_space(self, info: dict[str, Any] | None, cs_flags: int | None = None) -> None:
+        if isinstance(info, dict):
+            self._video_color_space = dict(info)
+            sig = (
+                f"fmt={info.get('format')}|primaries={info.get('primaries')}|"
+                f"transfer={info.get('transfer')}|matrix={info.get('matrix')}|"
+                f"fullRange={info.get('fullRange')}|size={info.get('width')}x{info.get('height')}"
+            )
+        elif cs_flags is not None and self._video_color_space is None:
+            matrix_code = int(cs_flags) & 0x0F
+            matrix_name = {
+                CS_MATRIX_UNSPECIFIED: "unspecified",
+                CS_MATRIX_BT709: "bt709",
+                CS_MATRIX_BT601: "bt601",
+                CS_MATRIX_RGB: "rgb",
+            }.get(matrix_code, f"code:{matrix_code}")
+            full_range = bool(int(cs_flags) & CS_FLAG_FULL_RANGE)
+            self._video_color_space = {
+                "format": None,
+                "primaries": None,
+                "transfer": None,
+                "matrix": matrix_name,
+                "fullRange": full_range,
+                "cs_flags": int(cs_flags),
+            }
+            sig = f"matrix={matrix_name}|fullRange={full_range}|flags={int(cs_flags)}"
+        else:
+            return
+
+        if sig != self._logged_video_cs_sig:
+            self._logged_video_cs_sig = sig
+            cs = self._video_color_space or {}
+            logger.info(
+                "WebRTC VideoFrame colorSpace: format=%s primaries=%s transfer=%s matrix=%s fullRange=%s",
+                cs.get("format"),
+                cs.get("primaries"),
+                cs.get("transfer"),
+                cs.get("matrix"),
+                cs.get("fullRange"),
+            )
+
     def _webrtc_frame(self):
         try:
             from ok.device.capture_methods.browser_webrtc import (
                 STATUS_ENDED,
                 WebRtcFrameReceiver,
-                parse_message,
                 place_in_viewport,
             )
         except ImportError:
             return None
 
-        if self._webrtc is None:
-            self._webrtc = WebRtcFrameReceiver()
+        if (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+            return None
 
-        if time.monotonic() >= self._next_tap_check:
-            self._next_tap_check = time.monotonic() + TAP_CHECK_INTERVAL
-            result, offset = self._run_quietly(self._install_tap_async()) or ("error", None)
+        webrtc = self._webrtc
+        if webrtc is None:
+            webrtc = WebRtcFrameReceiver()
+            self._webrtc = webrtc
+
+        now = time.monotonic()
+        # Once the WebRTC loopback socket is live and the tap has been installed, do NOT
+        # periodically call frame.evaluate(WEBRTC_COLOR_AWARE_TAP_JS) on the Playwright loop:
+        # synchronous CDP evaluate calls stall next_frame() under load. Rely on STATUS_ENDED,
+        # socket drops (request() -> None), and sustained STATUS_NO_FRAME to re-install.
+        webrtc_live = getattr(webrtc, "sock", None) is not None and bool(getattr(self, "_tap_installed", False))
+        if not webrtc_live and now >= self._next_tap_check:
+            self._next_tap_check = now + TAP_CHECK_INTERVAL
+            result, offset = self._run_quietly(self._install_tap_async(webrtc)) or ("error", None)
+            webrtc = self._webrtc
+            if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+                return None
             if result != "ok":
                 if result == "ws-failed":
                     logger.warning(
@@ -934,37 +1367,101 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
                         TAP_RETRY_AFTER_FAILURE,
                     )
                     self._next_tap_check = time.monotonic() + TAP_RETRY_AFTER_FAILURE
-                self._webrtc.disconnect()
+                self._tap_installed = False
+                webrtc.disconnect()
                 return None
             self._tap_offset = offset or (0.0, 0.0)
+            self._tap_installed = True
+            self._webrtc_no_frame_count = 0
 
-        message = self._webrtc.request()
+        webrtc = self._webrtc
+        if webrtc is None or (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+            return None
+
+        # Input priority gate: briefly wait if a browser input action is active so capture
+        # does not race Chromium renderer input ACKs.
+        idle_ev = getattr(self, "_input_idle_event", None)
+        if idle_ev is not None and not idle_ev.is_set():
+            idle_ev.wait(timeout=INPUT_PRIORITY_WAIT_SEC)
+            if (self.exit_event is not None and self.exit_event.is_set()) or not self.connected():
+                return None
+
+        # Cap WebRTC capture FPS so tight wait_until loops never saturate Chromium's renderer
+        # main thread with back-to-back 3MB VideoFrame.copyTo() + WebSocket transfers.
+        max_fps = float(getattr(self, "_max_capture_fps", DEFAULT_MAX_CAPTURE_FPS) or 0.0)
+        if max_fps > 0.0:
+            last_ts = float(getattr(self, "_last_frame_ts", 0.0) or 0.0)
+            if last_ts > 0.0:
+                min_interval = 1.0 / max_fps
+                remaining = min_interval - (time.monotonic() - last_ts)
+                if remaining > 0.0:
+                    if self.exit_event is not None:
+                        if self.exit_event.wait(timeout=remaining):
+                            return None
+                    else:
+                        time.sleep(remaining)
+
+        input_seq_before = int(getattr(self, "_input_seq", 0) or 0)
+        message = webrtc.request()
         if message is None:
+            if getattr(webrtc, "sock", None) is None:
+                self._tap_installed = False
+                self._next_tap_check = 0.0
+                self._webrtc_no_frame_count = 0
             return None
-        status, frame, content_rect, element_rect = parse_message(message)
+        status, frame, content_rect, element_rect, cs_flags = parse_webrtc_message(message)
         if status == STATUS_ENDED:
-            self._webrtc.disconnect()
+            webrtc.disconnect()
+            self._tap_installed = False
             self._next_tap_check = 0.0
-        if frame is None:
+            self._webrtc_no_frame_count = 0
+            self._logged_video_cs_sig = None
             return None
+        if frame is None:
+            no_frame_count = int(getattr(self, "_webrtc_no_frame_count", 0) or 0) + 1
+            self._webrtc_no_frame_count = no_frame_count
+            if no_frame_count >= WEBRTC_MAX_CONSECUTIVE_NO_FRAME:
+                webrtc.disconnect()
+                self._tap_installed = False
+                self._next_tap_check = 0.0
+                self._webrtc_no_frame_count = 0
+            return None
+        self._webrtc_no_frame_count = 0
+        # Only stamp _last_frame_ts if no input action finished while request() was in flight.
+        if int(getattr(self, "_input_seq", 0) or 0) == input_seq_before:
+            self._last_frame_ts = time.monotonic()
+        if self._logged_video_cs_sig is None:
+            self._record_video_color_space(None, cs_flags=cs_flags)
         return place_in_viewport(frame, content_rect, element_rect, self._size, self._tap_offset)
 
-    async def _install_tap_async(self):
-        from ok.device.capture_methods.browser_webrtc import TAP_JS
-
+    async def _install_tap_async(self, webrtc: Any = None):
         page = self.page
-        if page is None:
+        receiver = webrtc if webrtc is not None else self._webrtc
+        if page is None or receiver is None or (self.exit_event is not None and self.exit_event.is_set()):
+            return "no-video", None
+        ws_url = getattr(receiver, "url", None)
+        if not ws_url:
             return "no-video", None
         frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
         result = "no-video"
         for frame in frames:
+            if self._webrtc is None or (self.exit_event is not None and self.exit_event.is_set()):
+                return "closed", None
             try:
                 await self._allow_loopback_async(frame.url)
-                status = await frame.evaluate(TAP_JS, {"wsUrl": self._webrtc.url})
+                eval_res = await frame.evaluate(WEBRTC_COLOR_AWARE_TAP_JS, {"wsUrl": ws_url})
+                if isinstance(eval_res, dict):
+                    status = str(eval_res.get("status") or "no-video")
+                    cs_info = eval_res.get("videoColorSpace")
+                else:
+                    status = str(eval_res or "no-video")
+                    cs_info = None
                 if status == "ws-failed":
                     result = status
                 if status != "ok":
                     continue
+                if isinstance(cs_info, dict):
+                    self._record_video_color_space(cs_info)
                 if frame == page.main_frame:
                     return "ok", (0.0, 0.0)
                 box = await (await frame.frame_element()).bounding_box()
@@ -1093,7 +1590,8 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
           // 2. Secondary signal: connected RTCPeerConnection with live remote video receiver + large video/canvas
           const pcs = Array.isArray(window.__okPeerConnections) ? window.__okPeerConnections : [];
           let pcVideoLive = false;
-          for (const pc of pcs) {
+          for (const raw of pcs) {
+            const pc = (raw && typeof raw.deref === 'function') ? raw.deref() : raw;
             if (!pc) continue;
             const cs = String(pc.connectionState || '').toLowerCase();
             const ice = String(pc.iceConnectionState || '').toLowerCase();
@@ -1117,6 +1615,89 @@ class HeadlessBrowserCaptureMethod(_OkBaseCaptureMethod):
               if (isLargeVisible(c, 640, 360) && c.width >= 320 && c.height >= 180) {
                 return true;
               }
+            }
+          }
+          return false;
+        }"""
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame]
+        for frame in frames:
+            try:
+                if await frame.evaluate(script):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def has_connecting_or_live_webrtc(self) -> bool:
+        """Return True while a cloud WebRTC session is negotiating or actively mounted.
+
+        Unlike ``has_live_webrtc_video()``, this also matches the 5-15s startup window
+        after queue completion where Welink has already mounted ``#WelinkGameVideo`` or
+        opened a ``new``/``connecting`` ``RTCPeerConnection`` before the first decoded
+        video frame arrives (``readyState < 2`` / ``videoWidth == 0``). Used by
+        ``enter_game()`` to avoid clicking ``开始游戏`` a second time and self-kicking
+        the in-flight session.
+        """
+        if self._frame_source == "WebRTC video" and self._webrtc is not None and self._webrtc.connected:
+            return True
+        if not self.connected():
+            return False
+        return bool(self._run_quietly(self._detect_connecting_webrtc_async(), timeout=3.0))
+
+    async def _detect_connecting_webrtc_async(self) -> bool:
+        page = self.page
+        if page is None:
+            return False
+        script = r"""() => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            try {
+              const st = window.getComputedStyle(el);
+              if (!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+              const r = el.getBoundingClientRect();
+              return r.width >= 160 && r.height >= 90;
+            } catch (e) {
+              return false;
+            }
+          };
+
+          // 1. Welink player element already mounted & visible (even before readyState >= 2)
+          const gameWrap = document.getElementById('game-video') || document.getElementById('gameVideo');
+          if (gameWrap) {
+            const wv = gameWrap.querySelector('#WelinkGameVideo') || gameWrap.querySelector('video');
+            if (wv && isVisible(wv) && !wv.ended) {
+              return true;
+            }
+          }
+          const directWv = document.getElementById('WelinkGameVideo');
+          if (directWv && isVisible(directWv) && !directWv.ended) {
+            return true;
+          }
+
+          // 2. Any non-silent <video> with an attached MediaStream containing a live video track
+          for (const v of document.querySelectorAll('video')) {
+            if (String(v.currentSrc || v.src || '').includes('silent.')) continue;
+            const srcObj = v.srcObject;
+            if (srcObj && typeof srcObj.getVideoTracks === 'function') {
+              const tracks = srcObj.getVideoTracks();
+              if (tracks.some((t) => t && t.readyState === 'live') && !v.ended) return true;
+            }
+          }
+
+          // 3. Any active or negotiating RTCPeerConnection
+          const pcs = Array.isArray(window.__okPeerConnections) ? window.__okPeerConnections : [];
+          for (const raw of pcs) {
+            const pc = (raw && typeof raw.deref === 'function') ? raw.deref() : raw;
+            if (!pc) continue;
+            const sig = String(pc.signalingState || '').toLowerCase();
+            if (sig === 'closed') continue;
+            const cs = String(pc.connectionState || '').toLowerCase();
+            const ice = String(pc.iceConnectionState || '').toLowerCase();
+            if (
+              cs === 'new' || cs === 'connecting' || cs === 'connected' ||
+              ice === 'checking' || ice === 'connected' || ice === 'completed'
+            ) {
+              return true;
             }
           }
           return false;

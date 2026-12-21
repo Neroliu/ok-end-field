@@ -1138,7 +1138,8 @@ def test_pickle_lock_safe_catalog_nonblocking_status_and_stop_cleanup(tmp_path: 
     assert rt2._browser_capture is None
     assert rt2._ok_instance is None
 
-    # Post-task cleanup runs shutdown_ok and resets running=False even if stop_browser raises on failure
+    # Post-task cleanup runs shutdown_ok BEFORE stop_browser (preventing NoneType.height teardown race)
+    # and runs stop_browser + resets running=False even if shutdown_ok raises on failure
     rt3 = HeadlessRuntime(
         settings_path=tmp_path / "rt3.json",
         configs_dir=tmp_path / "configs3",
@@ -1146,11 +1147,11 @@ def test_pickle_lock_safe_catalog_nonblocking_status_and_stop_cleanup(tmp_path: 
     )
     cleanup_events: list[str] = []
     rt3.ensure_browser_started = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))  # type: ignore[method-assign]
-    rt3.stop_browser = lambda **kw: (cleanup_events.append("stop_browser"), (_ for _ in ()).throw(RuntimeError("close failed")))[1]  # type: ignore[method-assign]
-    rt3.shutdown_ok = lambda: cleanup_events.append("shutdown_ok")  # type: ignore[method-assign]
+    rt3.shutdown_ok = lambda: (cleanup_events.append("shutdown_ok"), (_ for _ in ()).throw(RuntimeError("ok quit failed")))[1]  # type: ignore[method-assign]
+    rt3.stop_browser = lambda **kw: cleanup_events.append("stop_browser")  # type: ignore[method-assign]
     rc = rt3.run_tasks_blocking(["DailyTask"], exit_browser_after=True, notify=False)
     assert rc != 0
-    assert cleanup_events == ["stop_browser", "shutdown_ok"]
+    assert cleanup_events == ["shutdown_ok", "stop_browser"]
     assert rt3.get_task_status()["running"] is False
 
 
@@ -4388,6 +4389,631 @@ def test_ef_browser_interaction_welink_click_scroll_and_key_timing(monkeypatch):
     events.clear()
     inter.send_key("esc", down_time=0.01)
     assert events == [("key_press", "Escape", MIN_KEY_HOLD_SEC * 1000.0)]
+
+
+def test_enter_game_post_queue_cooldown_and_connecting_webrtc_prevent_duplicate_start(tmp_path: Path):
+    """Regression for Dec 21 Run 1 & Run 2 duplicate '开始游戏' self-kick:
+    1. Staying in 'in_queue' continuously refreshes next_start_click_at so when the queue
+       clears before #WelinkGameVideo reaches readyState>=2, enter_game() does NOT click
+       '开始游戏' a second time.
+    2. Even after cooldown elapses, if has_connecting_or_live_webrtc() is True, enter_game()
+       defers clicking '开始游戏' instead of self-kicking the negotiating session.
+    3. Pre-task leftover '您已在其他设备登录云游戏，本次游戏结束' modal is dismissed cleanly.
+    """
+    from plugins.headless_cloud.hypergryph_cloud import HypergryphCloudManager
+
+    # Part A: Lobby -> click #1 -> in_queue (longer than start_click_cooldown) -> transitional lobby -> in_game
+    cap = _FakeCapture()
+    cap.auth["has_token"] = True
+    cap.text = "UID 123456 剩余时长 5小时 开始游戏"
+    cap.has_stream = False
+    cap.connecting = False
+    cap.has_connecting_or_live_webrtc = lambda: bool(cap.connecting or cap.has_stream)  # type: ignore[attr-defined]
+
+    start_clicks: list[str] = []
+    phase = {"step": 0}
+
+    mgr = HypergryphCloudManager(
+        capture_getter=lambda: cap,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 30}},
+        logs_dir=tmp_path / "logs_a",
+        sessions_dir=tmp_path / "sess_a",
+    )
+
+    orig_inspect = mgr.inspect_state
+
+    def _stepped_inspect():
+        phase["step"] += 1
+        s = phase["step"]
+        if s == 1:
+            cap.text = "退出登录 剩余可用时长 5小时 开始游戏"
+            cap.has_stream = False
+        elif s in (2, 3, 4):
+            # Queue lasts longer than start_click_cooldown (0.15s)
+            cap.text = "排队中 前方还有 3 人 预计等待 1 分钟"
+            cap.has_stream = False
+        elif s in (5, 6):
+            # Queue just ended, Welink WebRTC still negotiating -> inspect_state falls back to lobby
+            cap.text = "退出登录 剩余可用时长 5小时 开始游戏"
+            cap.has_stream = False
+        else:
+            cap.text = ""
+            cap.has_stream = True
+        return orig_inspect()
+
+    def _fake_click(labels, *, require_unobscured=False):
+        if "开始游戏" in labels:
+            start_clicks.append("开始游戏")
+            return {"clicked": True, "label": "开始游戏"}
+        return {"clicked": False, "label": ""}
+
+    mgr.inspect_state = _stepped_inspect  # type: ignore[method-assign]
+    mgr._click_text_button = _fake_click  # type: ignore[method-assign]
+
+    res = mgr.enter_game(
+        timeout=10.0,
+        poll_interval=0.06,
+        start_click_cooldown=0.15,
+        post_queue_cooldown=2.0,
+    )
+    assert res["ok"] is True
+    assert res["state"] == "in_game"
+    assert len(start_clicks) == 1, f"Expected exactly 1 start click, got {start_clicks}"
+
+    # Part B: Connecting WebRTC guard blocks start click even when cooldown=0
+    cap2 = _FakeCapture()
+    cap2.auth["has_token"] = True
+    cap2.text = "退出登录 剩余可用时长 5小时 开始游戏"
+    cap2.has_stream = False
+    cap2.connecting = True
+    cap2.has_connecting_or_live_webrtc = lambda: bool(cap2.connecting or cap2.has_stream)  # type: ignore[attr-defined]
+
+    mgr2 = HypergryphCloudManager(
+        capture_getter=lambda: cap2,
+        settings_getter=lambda: {"cloud": {"queue_timeout": 30}},
+        logs_dir=tmp_path / "logs_b",
+        sessions_dir=tmp_path / "sess_b",
+    )
+    clicks2: list[str] = []
+    ticks2 = {"n": 0}
+    orig_inspect2 = mgr2.inspect_state
+
+    def _stepped_inspect2():
+        ticks2["n"] += 1
+        if ticks2["n"] >= 3:
+            cap2.has_stream = True
+            cap2.text = ""
+        return orig_inspect2()
+
+    mgr2.inspect_state = _stepped_inspect2  # type: ignore[method-assign]
+    mgr2._click_text_button = lambda labels, **_kw: (clicks2.append(str(labels)), {"clicked": True, "label": labels[0]})[1]  # type: ignore[method-assign]
+
+    res2 = mgr2.enter_game(timeout=10.0, poll_interval=0.05, start_click_cooldown=0.0)
+    assert res2["ok"] is True
+    assert clicks2 == []
+
+    # Part C: _dismiss_transient_modals dismisses pre-task session-ended modal cleanly
+    cap3 = _FakeCapture()
+    cap3.text = "提示 您已在其他设备登录云游戏，本次游戏结束 知道了"
+    mgr3 = HypergryphCloudManager(
+        capture_getter=lambda: cap3,
+        settings_getter=lambda: {},
+        logs_dir=tmp_path / "logs_c",
+        sessions_dir=tmp_path / "sess_c",
+    )
+    dismissed_btns: list[list[str]] = []
+    mgr3._accept_agreement_modal = lambda: {"found": False, "accepted": False, "disabled": False}  # type: ignore[method-assign]
+    mgr3._click_text_button = lambda labels, **_kw: (dismissed_btns.append(list(labels)), {"clicked": True, "label": "知道了"})[1]  # type: ignore[method-assign]
+    mres = mgr3._dismiss_transient_modals()
+    assert mres["dismissed"] is True
+    assert mres["kind"] == "session_ended"
+    assert mres["button"] == "知道了"
+    assert mres["backoff_sec"] > 0
+    assert dismissed_btns and "知道了" in dismissed_btns[0]
+
+
+def test_in_task_cloud_session_health_watchdog_aborts_executor_on_disconnect(tmp_path: Path):
+    """Regression for Dec 21 Run 2 600s hang under '您已在其他设备登录云游戏，本次游戏结束' modal:
+    1. check_runtime_session_health() detects session-ended / inactivity / connection-error /
+       browser-closed / sustained lobby drop without screenshots.
+    2. _execute_single_ok_task() aborts TaskExecutor immediately and raises
+       CloudSessionDisconnectedError instead of hanging 600s.
+    3. _run_tasks_worker() records EXIT_ERROR and the exact disconnect reason.
+    """
+    import threading
+    import time
+    import types
+    from plugins.headless_cloud import CloudSessionDisconnectedError
+
+    cap = _FakeCapture()
+    cap.has_stream = True
+    cap.text = ""
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "hc.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+    rt._browser_capture = cap  # type: ignore[assignment]
+
+    # 1. Healthy live stream
+    h_ok = rt.cloud.check_runtime_session_health()
+    assert h_ok["healthy"] is True
+
+    # 2. Kick modal overlaid on video -> immediate unhealthy
+    cap.text = "提示 您已在其他设备登录云游戏，本次游戏结束 知道了"
+    h_kicked = rt.cloud.check_runtime_session_health()
+    assert h_kicked["healthy"] is False
+    assert h_kicked["kind"] == "session_ended"
+    assert "其他设备登录云游戏" in h_kicked["reason"]
+
+    # 3. Inactivity auto-exit modal -> immediate unhealthy
+    cap.text = "由于您长时间未操作，本次游戏已自动结束 知道了"
+    h_idle = rt.cloud.check_runtime_session_health()
+    assert h_idle["healthy"] is False
+    assert h_idle["kind"] == "session_ended"
+
+    # 4. Connection error modal -> immediate unhealthy
+    cap.text = "网络异常，已断开连接 重试连接"
+    h_conn = rt.cloud.check_runtime_session_health()
+    assert h_conn["healthy"] is False
+    assert h_conn["kind"] == "connection_error"
+
+    # 5. Sustained lobby drop requires 3 consecutive checks; live stream resets counter
+    cap.has_stream = False
+    cap.text = "退出登录 剩余可用时长 5小时 开始游戏"
+    assert rt.cloud.check_runtime_session_health(stream_loss_threshold=3)["healthy"] is True
+    assert rt.cloud.check_runtime_session_health(stream_loss_threshold=3)["healthy"] is True
+    cap.has_stream = True
+    assert rt.cloud.check_runtime_session_health(stream_loss_threshold=3)["healthy"] is True
+    cap.has_stream = False
+    assert rt.cloud.check_runtime_session_health(stream_loss_threshold=3)["healthy"] is True
+    assert rt.cloud.check_runtime_session_health(stream_loss_threshold=3)["healthy"] is True
+    h_lost = rt.cloud.check_runtime_session_health(stream_loss_threshold=3)
+    assert h_lost["healthy"] is False
+    assert h_lost["kind"] == "stream_lost"
+
+    # 6. Browser closed -> immediate unhealthy
+    cap._connected = False
+    h_closed = rt.cloud.check_runtime_session_health()
+    assert h_closed["healthy"] is False
+    assert h_closed["kind"] == "browser_closed"
+
+    # 7. _execute_single_ok_task aborts a stuck task quickly when session disconnects mid-task
+    cap._connected = True
+    cap.has_stream = True
+    cap.text = ""
+    rt.TASK_HEALTH_CHECK_INTERVAL = 0.05
+    exec_events: list[str] = []
+
+    class _StuckTask:
+        name = "DailyTask"
+        enabled = True
+
+        def disable(self):
+            self.enabled = False
+            exec_events.append("task_disable")
+
+    stuck_task = _StuckTask()
+
+    class _FakeExecutor:
+        current_task = stuck_task
+        onetime_tasks = [stuck_task]
+        exit_event = threading.Event()
+
+        def pause(self):
+            exec_events.append("pause")
+
+        def stop(self):
+            exec_events.append("stop")
+            self.current_task = None
+
+    class _FakeStartController:
+        _last_headless_device_error = ""
+
+        def do_start(self, _task_obj, exit_after=False):
+            return True
+
+    fake_ok = types.SimpleNamespace(
+        exit_event=threading.Event(),
+        headless_app=types.SimpleNamespace(start_controller=_FakeStartController()),
+        task_executor=_FakeExecutor(),
+        get_task=lambda _sel: (stuck_task, False),
+    )
+    rt._ok_instance = fake_ok
+
+    def _inject_kick():
+        time.sleep(0.08)
+        cap.text = "提示 您已在其他设备登录云游戏，本次游戏结束 知道了"
+
+    t_kick = threading.Thread(target=_inject_kick, daemon=True)
+    t_kick.start()
+    t0 = time.monotonic()
+    try:
+        rt._execute_single_ok_task(fake_ok, "DailyTask")
+        raise AssertionError("Expected CloudSessionDisconnectedError")
+    except CloudSessionDisconnectedError as exc:
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        assert "其他设备登录云游戏" in str(exc)
+    finally:
+        t_kick.join(timeout=1.0)
+    assert "pause" in exec_events and "stop" in exec_events
+    assert fake_ok.exit_event.is_set()
+
+    # 8. _run_tasks_worker handles CloudSessionDisconnectedError cleanly with EXIT_ERROR
+    rt2 = HeadlessRuntime(
+        settings_path=tmp_path / "hc2.json",
+        configs_dir=tmp_path / "configs2",
+        logs_dir=tmp_path / "logs2",
+    )
+    rt2.ensure_browser_started = lambda **kw: {}  # type: ignore[method-assign]
+    rt2.cloud.enter_game = lambda **kw: {"ok": True, "state": "in_game"}  # type: ignore[method-assign]
+    rt2.ensure_ok_initialized = lambda: object()  # type: ignore[method-assign]
+    rt2._execute_single_ok_task = lambda _ok, _sel: (_ for _ in ()).throw(  # type: ignore[method-assign]
+        CloudSessionDisconnectedError("云游戏会话已结束（您已在其他设备登录云游戏）", detail="您已在其他设备登录云游戏")
+    )
+    rt2.shutdown_ok = lambda: None  # type: ignore[method-assign]
+    rt2.stop_browser = lambda **kw: None  # type: ignore[method-assign]
+    rc = rt2.run_tasks_blocking(["DailyTask"], exit_browser_after=True, notify=False)
+    assert rc == EXIT_ERROR
+    st2 = rt2.get_task_status()
+    assert st2["last_result"] == "error"
+    assert "其他设备登录云游戏" in st2["last_error"]
+
+
+def test_shutdown_ok_stops_executor_before_browser_close_and_console_log_persists(tmp_path: Path):
+    """Regression for Dec 21 teardown NoneType.height race and Run 2+ missing process.log lines."""
+    import logging
+    import threading
+    import types
+
+    rt = HeadlessRuntime(
+        settings_path=tmp_path / "hc.json",
+        configs_dir=tmp_path / "configs",
+        logs_dir=tmp_path / "logs",
+    )
+
+    # 1. shutdown_ok stops & joins task_executor BEFORE ok_inst.quit()
+    events: list[str] = []
+    stop_sig = threading.Event()
+    exec_thread = threading.Thread(target=lambda: stop_sig.wait(timeout=2.0), daemon=True)
+    exec_thread.start()
+
+    class _FakeExec:
+        current_task = None
+        onetime_tasks: list[Any] = []
+        exit_event = threading.Event()
+        thread = exec_thread
+
+        def pause(self):
+            events.append("pause")
+
+        def stop(self):
+            events.append("exec_stop")
+            stop_sig.set()
+
+    fake_ok = types.SimpleNamespace(
+        exit_event=threading.Event(),
+        task_executor=_FakeExec(),
+        quit=lambda: events.append(f"ok_quit(thread_alive={exec_thread.is_alive()})"),
+    )
+    rt._ok_instance = fake_ok
+    rt.shutdown_ok()
+    assert events == ["pause", "exec_stop", "ok_quit(thread_alive=False)"]
+    assert rt._ok_instance is None
+
+    # 2. _attach_log_buffer preserves a single tagged console StreamHandler on headless_cloud
+    #    after OK() clears root logger handlers, and avoids duplicates when root has one.
+    root_lg = logging.getLogger()
+    hc_lg = logging.getLogger("headless_cloud")
+    orig_root = list(root_lg.handlers)
+    orig_hc = list(hc_lg.handlers)
+    try:
+        # Simulate OK() config_logger() wiping root handlers
+        root_lg.handlers = []
+        hc_lg.handlers = []
+        rt._attach_log_buffer()
+        tagged = [h for h in hc_lg.handlers if getattr(h, "_headless_cloud_console", False)]
+        assert len(tagged) == 1
+        assert isinstance(tagged[0], logging.StreamHandler)
+        # Idempotent on repeat calls
+        rt._attach_log_buffer()
+        tagged_again = [h for h in hc_lg.handlers if getattr(h, "_headless_cloud_console", False)]
+        assert len(tagged_again) == 1
+
+        # When root already has a StreamHandler, remove tagged handler to avoid duplicate output
+        root_lg.addHandler(logging.StreamHandler())
+        rt._attach_log_buffer()
+        tagged_after = [h for h in hc_lg.handlers if getattr(h, "_headless_cloud_console", False)]
+        assert len(tagged_after) == 0
+    finally:
+        root_lg.handlers = orig_root
+        hc_lg.handlers = orig_hc
+
+
+def test_webrtc_color_aware_tap_bt709_fps_cap_fastpath_and_input_priority(monkeypatch):
+    """Verify ok-nte 3db969a WebRTC hardening ported to ok-end-field:
+    1. BT.709 limited-range I420 and NV12 decode accurately via parse_webrtc_message().
+    2. _resolve_max_capture_fps honors default 12fps, OKEF_MAX_CAPTURE_FPS env, config, and 0=uncapped.
+    3. _webrtc_frame() skips periodic _install_tap_async while socket+tap are live, and resets on
+       STATUS_ENDED, socket drop, or WEBRTC_MAX_CONSECUTIVE_NO_FRAME consecutive no-frames.
+    4. begin_input_action()/end_input_action() gate capture and reset _last_frame_ts=0.0,
+       and EfBrowserInteraction._run_action() wraps input actions with them.
+    """
+    import asyncio
+    import struct
+    import numpy as np
+
+    from plugins.headless_cloud.headless_browser import (
+        CS_MATRIX_BT709,
+        DEFAULT_MAX_CAPTURE_FPS,
+        HeadlessBrowserCaptureMethod,
+        WEBRTC_COLOR_AWARE_TAP_JS,
+        WEBRTC_FORMAT_I420,
+        WEBRTC_FORMAT_NV12,
+        WEBRTC_HEADER_SIZE,
+        WEBRTC_MAGIC,
+        WEBRTC_MAX_CONSECUTIVE_NO_FRAME,
+        WEBRTC_STATUS_ENDED,
+        WEBRTC_STATUS_FRAME,
+        WEBRTC_STATUS_NO_FRAME,
+        _resolve_max_capture_fps,
+        parse_webrtc_message,
+    )
+
+    # 1. Tap JS includes pooledBuf, 2s rect cache, WeakRef unwrap, and colorSpace header
+    assert "pooledBuf" in WEBRTC_COLOR_AWARE_TAP_JS
+    assert "cachedRectAt" in WEBRTC_COLOR_AWARE_TAP_JS
+    assert "header[11] = encodeColorSpace" in WEBRTC_COLOR_AWARE_TAP_JS
+    assert "raw.deref" in WEBRTC_COLOR_AWARE_TAP_JS
+
+    # 2. BT.709 limited-range I420 & NV12 decode test: pure BT.709 green (R=0, G=255, B=0)
+    #    Y_lim = round(16 + 219 * 0.7152) = 173
+    #    Cb_lim = round(128 + 224 * (-0.7152 / 1.8556)) = 42
+    #    Cr_lim = round(128 + 224 * (-0.7152 / 1.5748)) = 26
+    w, h = 4, 4
+    y_plane = np.full((h, w), 173, dtype=np.uint8)
+    u_plane = np.full((h // 2, w // 2), 42, dtype=np.uint8)
+    v_plane = np.full((h // 2, w // 2), 26, dtype=np.uint8)
+
+    def _pack_msg(fmt: int, planes: list[bytes], offsets: list[int], strides: list[int], cs_flags: int) -> bytes:
+        hdr = struct.pack(
+            "<12I8f",
+            WEBRTC_MAGIC,
+            WEBRTC_STATUS_FRAME,
+            w,
+            h,
+            fmt,
+            offsets[0],
+            strides[0],
+            offsets[1],
+            strides[1],
+            offsets[2],
+            strides[2],
+            cs_flags,
+            0.0,
+            0.0,
+            float(w),
+            float(h),
+            0.0,
+            0.0,
+            float(w),
+            float(h),
+        )
+        assert len(hdr) == WEBRTC_HEADER_SIZE
+        return hdr + b"".join(planes)
+
+    i420_msg = _pack_msg(
+        WEBRTC_FORMAT_I420,
+        [y_plane.tobytes(), u_plane.tobytes(), v_plane.tobytes()],
+        [0, w * h, w * h + (w * h) // 4],
+        [w, w // 2, w // 2],
+        CS_MATRIX_BT709,
+    )
+    st, bgr_i420, _, _, flags = parse_webrtc_message(i420_msg)
+    assert st == WEBRTC_STATUS_FRAME and flags == CS_MATRIX_BT709
+    assert bgr_i420.shape == (h, w, 3)
+    # BGR for pure green should be ~(0, 255, 0)
+    assert int(bgr_i420[0, 0, 0]) <= 3 and int(bgr_i420[0, 0, 1]) >= 252 and int(bgr_i420[0, 0, 2]) <= 3
+
+    uv_interleaved = np.stack([u_plane, v_plane], axis=-1).tobytes()
+    nv12_msg = _pack_msg(
+        WEBRTC_FORMAT_NV12,
+        [y_plane.tobytes(), uv_interleaved],
+        [0, w * h, 0],
+        [w, w, 0],
+        CS_MATRIX_BT709,
+    )
+    st2, bgr_nv12, _, _, _ = parse_webrtc_message(nv12_msg)
+    assert st2 == WEBRTC_STATUS_FRAME
+    assert int(bgr_nv12[0, 0, 0]) <= 3 and int(bgr_nv12[0, 0, 1]) >= 252 and int(bgr_nv12[0, 0, 2]) <= 3
+
+    # 3. FPS cap resolution
+    monkeypatch.delenv("OKEF_MAX_CAPTURE_FPS", raising=False)
+    assert _resolve_max_capture_fps({}) == DEFAULT_MAX_CAPTURE_FPS == 12.0
+    monkeypatch.setenv("OKEF_MAX_CAPTURE_FPS", "20")
+    assert _resolve_max_capture_fps({}) == 20.0
+    assert _resolve_max_capture_fps({"max_capture_fps": 0}) == 0.0
+    assert _resolve_max_capture_fps({"max_capture_fps": 120}) == 60.0
+
+    # 4. _webrtc_frame fast-path & reset triggers
+    cap = HeadlessBrowserCaptureMethod({"max_capture_fps": 0}, exit_event=None)
+    try:
+        cap.page = type("P", (), {"is_closed": lambda self: False})()
+        install_calls = 0
+
+        async def _fake_install(_webrtc=None):
+            nonlocal install_calls
+            install_calls += 1
+            return "ok", (0.0, 0.0)
+
+        cap._install_tap_async = _fake_install  # type: ignore[method-assign]
+
+        no_frame_msg = struct.pack("<12I8f", WEBRTC_MAGIC, WEBRTC_STATUS_NO_FRAME, *([0] * 10), *([0.0] * 8))
+        ended_msg = struct.pack("<12I8f", WEBRTC_MAGIC, WEBRTC_STATUS_ENDED, *([0] * 10), *([0.0] * 8))
+
+        class _FakeReceiver:
+            url = "ws://127.0.0.1:9999"
+
+            def __init__(self):
+                self.sock = object()
+                self.next_msg: bytes | None = i420_msg
+                self.disconnects = 0
+
+            def request(self):
+                return self.next_msg
+
+            def disconnect(self):
+                self.disconnects += 1
+                self.sock = None
+
+            def close(self):
+                self.sock = None
+
+        recv = _FakeReceiver()
+        cap._webrtc = recv
+
+        # First call installs tap; second call uses fast-path without re-installing tap
+        f1 = cap._webrtc_frame()
+        f2 = cap._webrtc_frame()
+        assert f1 is not None and f2 is not None
+        assert install_calls == 1
+        assert cap._tap_installed is True
+
+        # STATUS_ENDED resets tap state
+        recv.next_msg = ended_msg
+        assert cap._webrtc_frame() is None
+        assert cap._tap_installed is False and cap._next_tap_check == 0.0 and recv.disconnects == 1
+
+        # Re-establish tap, then 15 consecutive STATUS_NO_FRAME resets tap
+        recv.sock = object()
+        recv.next_msg = i420_msg
+        assert cap._webrtc_frame() is not None
+        assert install_calls == 2 and cap._tap_installed is True
+
+        recv.next_msg = no_frame_msg
+        for _ in range(WEBRTC_MAX_CONSECUTIVE_NO_FRAME):
+            assert cap._webrtc_frame() is None
+        assert cap._tap_installed is False and recv.disconnects == 2
+
+        # Input priority gate & throttle invalidation
+        cap._last_frame_ts = 12345.0
+        cap.begin_input_action()
+        assert not cap._input_idle_event.is_set()
+        cap.end_input_action()
+        assert cap._input_idle_event.is_set()
+        assert cap._last_frame_ts == 0.0
+    finally:
+        cap.close()
+
+    # 5. EfBrowserInteraction._run_action wraps capture begin/end_input_action
+    calls: list[str] = []
+
+    class _TrackedCap:
+        width = 1920
+        height = 1080
+        page = type(
+            "P",
+            (),
+            {"keyboard": type("K", (), {"press": staticmethod(lambda *a, **kw: asyncio.sleep(0))})()},
+        )()
+
+        def begin_input_action(self):
+            calls.append("begin")
+
+        def end_input_action(self):
+            calls.append("end")
+
+        def run_in_loop(self, coro):
+            calls.append("run")
+            return asyncio.run(coro)
+
+    inter = EfBrowserInteraction(_TrackedCap())
+    inter.send_key("esc")
+    assert calls == ["begin", "run", "end"]
+
+
+def test_tiny_chroma_grayscale_fallback_hook_and_uninstall():
+    """Verify FeatureSet.find_one_feature tiny-icon grayscale fallback recovers 4:2:0
+    chroma-degraded <=24px templates (like 17x13 fL.give_gift), skips large templates
+    and strict thresholds, and cleanly restores FeatureSet on uninstall_hooks().
+    """
+    import cv2
+    import numpy as np
+    from ok.feature.FeatureSet import FeatureSet
+
+    orig_fn = FeatureSet.find_one_feature
+
+    # Build a 17x13 bright-yellow-on-dark-gray template (mimicking fL.give_gift)
+    tpl = np.full((13, 17, 3), (45, 45, 45), dtype=np.uint8)
+    cv2.line(tpl, (3, 7), (7, 10), (20, 220, 235), 2)
+    cv2.line(tpl, (7, 10), (14, 3), (20, 220, 235), 2)
+
+    # Embed in a 120x120 dark frame with realistic 4:2:0 chroma distortion (swap R/B chroma while
+    # preserving luma so BGR TM_CCOEFF_NORMED drops < 0.80 while grayscale stays > 0.85)
+    frame = np.full((120, 120, 3), (45, 45, 45), dtype=np.uint8)
+    patch = tpl.copy()
+    mask = patch[:, :, 1] > 100
+    patch[mask] = (235, 195, 110)  # chroma-shifted checkmark with similar luminance
+    frame[40:53, 50:67] = patch
+
+    bgr_score = float(cv2.matchTemplate(frame[30:65, 40:80], tpl, cv2.TM_CCOEFF_NORMED).max())
+    gray_score = float(
+        cv2.matchTemplate(
+            cv2.cvtColor(frame[30:65, 40:80], cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY),
+            cv2.TM_CCOEFF_NORMED,
+        ).max()
+    )
+    assert bgr_score < 0.80, f"Expected degraded BGR < 0.80, got {bgr_score}"
+    assert gray_score >= 0.85, f"Expected preserved gray >= 0.85, got {gray_score}"
+
+    fs = FeatureSet.__new__(FeatureSet)
+    fs.width = 120
+    fs.height = 120
+    fs.default_threshold = 0.80
+    fs.default_horizontal_variance = 0.02
+    fs.default_vertical_variance = 0.02
+    fs.feature_dict = {}
+    fs.check_size = lambda _mat: None  # type: ignore[method-assign]
+    fs._draw_boxes_enabled = lambda: False  # type: ignore[method-assign]
+
+    # Without hook -> BGR match fails
+    assert fs.find_one_feature(frame, "tiny_icon", template=tpl, threshold=0.80) == []
+
+    cap_state = {"connected": True}
+    fake_cap = type("C", (), {"connected": lambda self: cap_state["connected"]})()
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        assert installed["tiny_chroma_gray_fallback"] is True
+        assert FeatureSet.find_one_feature is not orig_fn
+
+        # 1. With connected capture -> tiny 17x13 icon matches via grayscale fallback!
+        matches = fs.find_one_feature(frame, "tiny_icon", template=tpl, threshold=0.80)
+        assert len(matches) == 1
+        assert matches[0].x == 50 and matches[0].y == 40
+        assert matches[0].confidence >= 0.81
+
+        # 2. Disconnected capture -> fallback inactive
+        cap_state["connected"] = False
+        assert fs.find_one_feature(frame, "tiny_icon", template=tpl, threshold=0.80) == []
+        cap_state["connected"] = True
+
+        # 3. Strict threshold (> 0.85) -> fallback skipped
+        assert fs.find_one_feature(frame, "tiny_icon", template=tpl, threshold=0.90) == []
+
+        # 4. Large template (32x32 > 24px) -> fallback skipped
+        big_tpl = cv2.resize(tpl, (32, 32), interpolation=cv2.INTER_NEAREST)
+        big_frame = np.full((120, 120, 3), (45, 45, 45), dtype=np.uint8)
+        big_patch = big_tpl.copy()
+        big_patch[big_patch[:, :, 1] > 100] = (235, 195, 110)
+        big_frame[40:72, 50:82] = big_patch
+        assert fs.find_one_feature(big_frame, "big_icon", template=big_tpl, threshold=0.80) == []
+    finally:
+        uninstall_hooks()
+
+    assert FeatureSet.find_one_feature is orig_fn
+
 
 
 

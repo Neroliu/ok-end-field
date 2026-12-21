@@ -1,6 +1,6 @@
 # Cross-platform / Linux headless cloud gaming dependencies for OK-EF (ok-end-field).
 # Used by Dockerfile and Linux installations alongside:
-#   pip install --no-deps ok-script==2.0.22
+#   pip install --no-deps ok-script==3.0.18
 #
 # Windows-only packages (pywin32, pycaw, pydirectinput, mouse, comtypes) and heavy Qt GUI packages
 # (PySide6-Essentials, PySide6-Fluent-Widgets) are intentionally excluded and bridged by

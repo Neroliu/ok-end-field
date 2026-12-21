@@ -137,6 +137,21 @@ CONNECTION_ERROR_MARKERS = (
     "断开连接",
 )
 
+# Cloud session ended / kicked / inactivity / playtime-expired modals rendered on the web
+# layer above the (frozen/blurred) game video. Must abort running OK tasks immediately
+# instead of letting ensure_main() spin for 600s.
+CLOUD_SESSION_ENDED_MARKERS = (
+    "您已在其他设备登录云游戏",
+    "本次游戏结束",
+    "本次游戏已自动结束",
+    "由于您长时间未操作",
+    "您的游戏时长已用完",
+    "本次云游戏已结束",
+    "游戏已结束",
+    "游戏已断开",
+    "已在其他设备登录",
+)
+
 # Retryable Hypergryph dispatch / queue / runtime error modals (codes 21002, 21003,
 # 22001-22003, 6017/6114/504/-1, 6076/6095-6108, etc.) that require clicking "知道了"
 # (which invokes Hypergryph's gameManager.exitGame()) and backing off before retrying.
@@ -176,9 +191,14 @@ INFLIGHT_STARTUP_MARKERS = (
     "正在恢复排队进程",
     "正在分配",
     "正在连接",
+    "正在启动",
+    "正在进入游戏",
+    "游戏启动中",
+    "加载中",
 )
 
 DEFAULT_START_CLICK_COOLDOWN = 12.0
+DEFAULT_POST_QUEUE_START_COOLDOWN = 25.0
 DEFAULT_DATA_PROCESSING_BACKOFF = 10.0
 DEFAULT_SESSION_RETRY_BACKOFF = 8.0
 DEFAULT_RATE_LIMIT_BACKOFF = 10.0
@@ -1238,6 +1258,8 @@ class HypergryphCloudManager:
         self._last_disabled_agreement_log_at: float = 0.0
         self._last_startup_inflight_log_at: float = 0.0
         self._last_rate_limit_log_at: float = 0.0
+        self._last_connecting_guard_log_at: float = 0.0
+        self._consecutive_stream_loss_checks: int = 0
 
     def _capture(self) -> Any:
         return self._capture_getter()
@@ -1364,6 +1386,104 @@ class HypergryphCloudManager:
             }
         return matched
 
+    def check_runtime_session_health(self, *, stream_loss_threshold: int = 3) -> dict[str, Any]:
+        """Lightweight in-task cloud session health check (no screenshots or cookie queries).
+
+        Detects web-layer session-ended modals (e.g. ``您已在其他设备登录云游戏，本次游戏结束``,
+        inactivity auto-exit), connection-error dialogs, maintenance overlays, browser closure,
+        and sustained drops back to the lobby/login page while a task is executing.
+        """
+        cap = self._capture()
+        if cap is None or not cap.connected():
+            reason = "无头浏览器页面已关闭或断开"
+            with self._lock:
+                self.state = "stopped"
+                self.detail = reason
+                self.last_checked_at = time.time()
+            return {"healthy": False, "kind": "browser_closed", "marker": "browser_closed", "reason": reason}
+
+        frame_texts: list[str] = []
+        try:
+            frames = cap.evaluate_all_frames(
+                "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : ''"
+            )
+            for item in frames or []:
+                t = str(item.get("result") or "")
+                if t:
+                    frame_texts.append(t)
+        except Exception:
+            try:
+                t = str(cap.get_visible_text() or "")
+                if t:
+                    frame_texts.append(t)
+            except Exception:
+                return {"healthy": True, "kind": "ok", "marker": "", "reason": ""}
+
+        text = _normalize_text("\n".join(frame_texts))
+
+        ended_marker = next((m for m in CLOUD_SESSION_ENDED_MARKERS if m in text), "")
+        if ended_marker:
+            reason = f"云游戏会话已结束（{ended_marker}）"
+            with self._lock:
+                self.state = "disconnected"
+                self.detail = reason
+                self.last_checked_at = time.time()
+            return {"healthy": False, "kind": "session_ended", "marker": ended_marker, "reason": reason}
+
+        conn_marker = next((m for m in CONNECTION_ERROR_MARKERS if m in text), "")
+        if conn_marker:
+            reason = f"云游戏连接异常断开（{conn_marker}）"
+            with self._lock:
+                self.state = "disconnected"
+                self.detail = reason
+                self.last_checked_at = time.time()
+            return {"healthy": False, "kind": "connection_error", "marker": conn_marker, "reason": reason}
+
+        maint = self._match_maintenance_text(text)
+        if maint:
+            self.check_web_maintenance(confirm=False)
+            return {
+                "healthy": False,
+                "kind": "maintenance",
+                "marker": maint,
+                "reason": f"检测到服务器维护（{maint}）",
+            }
+
+        has_stream = False
+        try:
+            has_stream = bool(cap.has_live_webrtc_video())
+        except Exception:
+            has_stream = True
+
+        if has_stream:
+            self._consecutive_stream_loss_checks = 0
+            return {"healthy": True, "kind": "ok", "marker": "", "reason": ""}
+
+        session_expired = "登录已失效" in text or "登录信息已失效" in text or "请重新登录" in text
+        back_in_lobby = "开始游戏" in text and (
+            any(m in text for m in LOBBY_AUTH_TEXTS) or any(m in text for m in LANDING_PAGE_MARKERS)
+        )
+        if session_expired or back_in_lobby:
+            self._consecutive_stream_loss_checks += 1
+            eff_threshold = max(1, int(stream_loss_threshold))
+            if self._consecutive_stream_loss_checks >= eff_threshold:
+                kind = "session_expired" if session_expired else "stream_lost"
+                marker = "登录已失效" if session_expired else "lobby_fallback"
+                reason = (
+                    "云游戏登录态已失效，会话已中断"
+                    if session_expired
+                    else "云游戏画面已断开并退回大厅页面"
+                )
+                with self._lock:
+                    self.state = "need_login" if session_expired else "disconnected"
+                    self.detail = reason
+                    self.last_checked_at = time.time()
+                return {"healthy": False, "kind": kind, "marker": marker, "reason": reason}
+        else:
+            self._consecutive_stream_loss_checks = 0
+
+        return {"healthy": True, "kind": "ok", "marker": "", "reason": ""}
+
     def _save_maintenance_screenshot(self) -> str:
         cap = self._capture()
         if cap is None or not cap.connected():
@@ -1486,6 +1606,7 @@ class HypergryphCloudManager:
 
         # 2. Live WebRTC game stream active
         if has_stream:
+            self._consecutive_stream_loss_checks = 0
             self._update_cloud_quota(raw_text, logged_in=True, in_game=True)
             with self._lock:
                 self.state = "in_game"
@@ -1804,6 +1925,34 @@ class HypergryphCloudManager:
                 "backoff_sec": min(backoff, 4.0),
             }
 
+        # Prior cloud session ended / kicked modal (e.g. "您已在其他设备登录云游戏，本次游戏结束")
+        ended_marker = next((m for m in CLOUD_SESSION_ENDED_MARKERS if m in text), "")
+        if ended_marker:
+            res = self._click_text_button(["知道了", "我知道了", "确定", "确认"])
+            btn_label = str(res.get("label") or "")
+            if res.get("clicked"):
+                logger.info(
+                    "Dismissed Hypergryph session-ended modal %r via %r; backing off %.1fs before restarting.",
+                    ended_marker,
+                    btn_label,
+                    DEFAULT_SESSION_RETRY_BACKOFF,
+                )
+                return {
+                    **empty,
+                    "dismissed": True,
+                    "kind": "session_ended",
+                    "marker": ended_marker,
+                    "button": btn_label,
+                    "backoff_sec": DEFAULT_SESSION_RETRY_BACKOFF,
+                }
+            return {
+                **empty,
+                "dismissed": True,
+                "kind": "session_ended_pending",
+                "marker": ended_marker,
+                "backoff_sec": min(DEFAULT_SESSION_RETRY_BACKOFF, 4.0),
+            }
+
         # Code 12105 rate-limit toast: suppress clicking 开始游戏 and back off
         rate_marker = next((m for m in RATE_LIMIT_TOAST_MARKERS if m in text), "")
         if rate_marker:
@@ -1997,6 +2146,7 @@ class HypergryphCloudManager:
         on_quota: Callable[[dict[str, Any]], None] | None = None,
         login_hydration_grace: float | None = None,
         start_click_cooldown: float = DEFAULT_START_CLICK_COOLDOWN,
+        post_queue_cooldown: float | None = None,
         retry_backoff_sec: float | None = None,
     ) -> dict[str, Any]:
         cap = self._capture()
@@ -2019,6 +2169,14 @@ class HypergryphCloudManager:
         cloud_cfg = (self._settings_getter() or {}).get("cloud") or {}
         max_wait = float(timeout if timeout is not None else cloud_cfg.get("queue_timeout", 3600))
         eff_start_cooldown = max(0.0, float(start_click_cooldown))
+        if post_queue_cooldown is not None:
+            eff_post_queue_cooldown = max(0.0, float(post_queue_cooldown))
+        else:
+            eff_post_queue_cooldown = (
+                max(eff_start_cooldown, DEFAULT_POST_QUEUE_START_COOLDOWN)
+                if eff_start_cooldown >= 1.0
+                else eff_start_cooldown
+            )
         start_time = time.monotonic()
         deadline = start_time + max(10.0, max_wait)
         next_start_click_at = 0.0
@@ -2103,6 +2261,7 @@ class HypergryphCloudManager:
             _check_and_report_quota(st)
 
             if state == "in_game":
+                self._consecutive_stream_loss_checks = 0
                 self._persist_confirmed_login(cap, account_tag=account_tag, save_snapshot=True, force_snapshot=True)
                 cap.focus_game_surface()
                 return {"ok": True, "state": "in_game", "message": "已成功进入《云·终末地》"}
@@ -2116,6 +2275,8 @@ class HypergryphCloudManager:
                     if retry_backoff_sec is not None and kind in (
                         "session_retry",
                         "session_retry_pending",
+                        "session_ended",
+                        "session_ended_pending",
                         "rate_limit",
                         "new_version",
                         "connection_error",
@@ -2139,17 +2300,33 @@ class HypergryphCloudManager:
             if state == "logged_in_lobby":
                 now_mono = time.monotonic()
                 if now_mono >= next_start_click_at:
-                    clicked = self._click_text_button(
-                        ["开始游戏", "进入游戏", "立即体验", "启动游戏"],
-                        require_unobscured=True,
-                    )
-                    if clicked.get("clicked"):
-                        logger.info("Clicked cloud game start button: %s", clicked.get("label"))
-                        next_start_click_at = time.monotonic() + eff_start_cooldown
+                    has_connecting_fn = getattr(cap, "has_connecting_or_live_webrtc", None)
+                    if callable(has_connecting_fn) and bool(has_connecting_fn()):
+                        guard_backoff = min(max(eff_start_cooldown, 0.2), 6.0)
+                        next_start_click_at = max(next_start_click_at, now_mono + guard_backoff)
+                        if (now_mono - self._last_connecting_guard_log_at) >= 8.0:
+                            self._last_connecting_guard_log_at = now_mono
+                            logger.info(
+                                "Cloud WebRTC session already connecting/mounted; deferring duplicate start click for %.1fs.",
+                                guard_backoff,
+                            )
+                    else:
+                        clicked = self._click_text_button(
+                            ["开始游戏", "进入游戏", "立即体验", "启动游戏"],
+                            require_unobscured=True,
+                        )
+                        if clicked.get("clicked"):
+                            logger.info("Clicked cloud game start button: %s", clicked.get("label"))
+                            next_start_click_at = time.monotonic() + eff_start_cooldown
             elif state == "in_queue":
+                # Continuously extend start-click cooldown while queued so the 10-15s
+                # post-queue Welink WebRTC startup transition never triggers a duplicate
+                # "开始游戏" click that self-kicks the newly allocated cloud session.
+                next_start_click_at = max(next_start_click_at, time.monotonic() + eff_post_queue_cooldown)
                 q = self.queue_info or {}
                 if q.get("ready_to_enter"):
                     self._click_text_button(["进入游戏", "点击进入游戏", "立即进入"])
+                    next_start_click_at = max(next_start_click_at, time.monotonic() + eff_post_queue_cooldown)
                 logger.info("Waiting in《云·终末地》queue: %s", q.get("excerpt", "")[:80])
             elif state == "loading":
                 if time.monotonic() - loading_since > 25.0:
