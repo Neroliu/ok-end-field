@@ -1,0 +1,1006 @@
+"""Unit and local integration tests for OK-EF Native Protocol Mode (cgm-webrtc sidecar)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import socket
+import struct
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+import numpy as np
+import pytest
+
+from plugins.headless_cloud.win32_compat import install_win32_compat
+
+install_win32_compat()
+
+from plugins.headless_cloud import CloudLoginRequiredError, CloudPlaytimeExhaustedError, EXIT_OK
+from plugins.headless_cloud.config_overlay import (
+    PluginSettingsStore,
+    build_headless_ok_config,
+    validate_transport_mode,
+)
+from plugins.headless_cloud.native_stream import (
+    CGMF_FORMAT_BGR24,
+    CGMF_MAGIC_BYTES_BE,
+    CGMF_MAGIC_BYTES_LE,
+    HypergryphCloudHttpClient,
+    NativeCloudSessionManager,
+    NativeStreamCaptureMethod,
+    NativeStreamInteraction,
+    compute_hypergryph_signature,
+    decrypt_jwe_ecdh_es,
+    encrypt_jwe_ecdh_es,
+    generate_ecdh_p256_keypair,
+    parse_cgmf_frame,
+    probe_native_sidecar,
+)
+from plugins.headless_cloud.runtime import HeadlessRuntime
+
+
+# ── Helpers: Mock HTTP/WS cgm-webrtc sidecar & mock requests session ──
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _pack_cgmf(frame: np.ndarray, *, seq: int = 1, magic: bytes = CGMF_MAGIC_BYTES_BE) -> bytes:
+    h, w, _ = frame.shape
+    header = magic + struct.pack("<IIII", w, h, seq, CGMF_FORMAT_BGR24)
+    return header + frame.astype(np.uint8).tobytes()
+
+
+class MockSidecarServer:
+    """In-process Starlette/Uvicorn-backed mock cgm-webrtc server supporting HTTP + WebSockets."""
+
+    def __init__(self, *, token: str = "test-secret-token"):
+        self.token = token
+        self.port = _pick_free_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.created_sessions: list[dict[str, Any]] = []
+        self.deleted_sessions: list[str] = []
+        self.inputs: list[dict[str, Any]] = []
+        self.game_data_posts: list[dict[str, Any]] = []
+        self.session_state: str = "streaming"
+        self.ended_reason: str = ""
+        self.frame_seq: int = 1
+        self.frame_bgr: np.ndarray = np.zeros((36, 64, 3), dtype=np.uint8)
+        self.frame_bgr[:, :, 0] = 40
+        self.frame_bgr[:, :, 1] = 120
+        self.frame_bgr[:, :, 2] = 220
+        self.frame_jpg: bytes = b"\xff\xd8\xff\xe0MOCKJPEG\xff\xd9"
+        self.events_to_push: list[dict[str, Any]] = []
+        self._event_queues: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._server: Any = None
+        self._thread: threading.Thread | None = None
+
+    def push_event(self, event: dict[str, Any]) -> None:
+        if self._event_queues:
+            for loop, q in list(self._event_queues):
+                loop.call_soon_threadsafe(q.put_nowait, dict(event))
+        else:
+            self.events_to_push.append(dict(event))
+
+    def start(self) -> None:
+        from starlette.applications import Starlette
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse, Response
+        from starlette.routing import Route, WebSocketRoute
+        from starlette.websockets import WebSocket
+        import uvicorn
+
+        srv = self
+
+        def _check_auth(headers: Any, query: Any = None) -> bool:
+            if not srv.token:
+                return True
+            auth = headers.get("authorization") or ""
+            if auth == f"Bearer {srv.token}":
+                return True
+            if query is not None and query.get("token") == srv.token:
+                return True
+            return False
+
+        async def health(request: Request) -> Response:
+            return JSONResponse(
+                {
+                    "status": "ok",
+                    "version": "0.1.0-test",
+                    "protocols": ["welink", "mihoyo"],
+                    "codecs": {"h264": True, "opus": True},
+                }
+            )
+
+        async def create_session(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            body = await request.json()
+            sid = f"sess-{len(srv.created_sessions) + 1}"
+            srv.created_sessions.append({"session_id": sid, "body": body})
+            return JSONResponse({"session_id": sid, "protocol": body.get("protocol", "welink"), "state": srv.session_state})
+
+        async def session_status(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            sid = request.path_params["sid"]
+            h, w, _ = srv.frame_bgr.shape
+            return JSONResponse(
+                {
+                    "session_id": sid,
+                    "state": srv.session_state,
+                    "width": w,
+                    "height": h,
+                    "frame_seq": srv.frame_seq,
+                    "fps": 30.0,
+                    "color_space": "bt709",
+                    "ended_reason": srv.ended_reason,
+                    "last_error": srv.ended_reason if srv.session_state == "error" else "",
+                }
+            )
+
+        async def frame_bgr(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            h, w, _ = srv.frame_bgr.shape
+            srv.frame_seq += 1
+            return Response(
+                content=srv.frame_bgr.tobytes(),
+                media_type="application/octet-stream",
+                headers={
+                    "X-Frame-Width": str(w),
+                    "X-Frame-Height": str(h),
+                    "X-Frame-Seq": str(srv.frame_seq),
+                    "X-Frame-ColorSpace": "bt709",
+                },
+            )
+
+        async def frame_jpg(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            return Response(content=srv.frame_jpg, media_type="image/jpeg")
+
+        async def post_input(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            body = await request.json()
+            srv.inputs.append(body)
+            return JSONResponse({"ok": True})
+
+        async def post_game_data(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            body = await request.json()
+            srv.game_data_posts.append(body)
+            return JSONResponse({"ok": True})
+
+        async def delete_session(request: Request) -> Response:
+            if not _check_auth(request.headers):
+                return JSONResponse({"error": "unauthorized"}, status_code=401)
+            sid = request.path_params["sid"]
+            srv.deleted_sessions.append(sid)
+            return JSONResponse({"ok": True})
+
+        async def ws_video(websocket: WebSocket) -> None:
+            if not _check_auth(websocket.headers, websocket.query_params):
+                await websocket.close(code=4401)
+                return
+            await websocket.accept()
+            try:
+                _ = await websocket.receive_text()
+                srv.frame_seq += 1
+                await websocket.send_bytes(_pack_cgmf(srv.frame_bgr, seq=srv.frame_seq))
+            except Exception:
+                pass
+            finally:
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
+
+        async def ws_events(websocket: WebSocket) -> None:
+            if not _check_auth(websocket.headers, websocket.query_params):
+                await websocket.close(code=4401)
+                return
+            await websocket.accept()
+            loop = asyncio.get_running_loop()
+            q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            for pending in srv.events_to_push:
+                q.put_nowait(pending)
+            srv.events_to_push.clear()
+            srv._event_queues.append((loop, q))
+            try:
+                while True:
+                    ev = await asyncio.wait_for(q.get(), timeout=15.0)
+                    await websocket.send_text(json.dumps(ev, ensure_ascii=False))
+            except Exception:
+                pass
+            finally:
+                srv._event_queues = [(l, item) for (l, item) in srv._event_queues if item is not q]
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
+
+        app = Starlette(
+            routes=[
+                Route("/health", health, methods=["GET"]),
+                Route("/api/sessions", create_session, methods=["POST"]),
+                Route("/api/sessions/{sid}/status", session_status, methods=["GET"]),
+                Route("/api/sessions/{sid}/frame.bgr", frame_bgr, methods=["GET"]),
+                Route("/api/sessions/{sid}/frame.jpg", frame_jpg, methods=["GET"]),
+                Route("/api/sessions/{sid}/input", post_input, methods=["POST"]),
+                Route("/api/sessions/{sid}/game_data", post_game_data, methods=["POST"]),
+                Route("/api/sessions/{sid}", delete_session, methods=["DELETE"]),
+                WebSocketRoute("/api/sessions/{sid}/video", ws_video),
+                WebSocketRoute("/api/sessions/{sid}/events", ws_events),
+            ]
+        )
+
+        config = uvicorn.Config(app, host="127.0.0.1", port=self.port, log_level="error")
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(target=self._server.run, daemon=True, name="MockCgmSidecar")
+        self._thread.start()
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if probe_native_sidecar(self.base_url, self.token, timeout=0.5) is not None:
+                return
+            time.sleep(0.05)
+        raise RuntimeError("MockSidecarServer failed to start")
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.should_exit = True
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+
+@pytest.fixture()
+def mock_sidecar():
+    srv = MockSidecarServer(token="sidecar-secret-123")
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: Any, status_code: int = 200):
+        self._payload = payload
+        self.status_code = status_code
+        self.text = json.dumps(payload, ensure_ascii=False) if isinstance(payload, (dict, list)) else str(payload)
+
+    def json(self) -> Any:
+        return self._payload
+
+    def raise_for_status(self) -> None:
+        if self.status_code >= 400:
+            raise RuntimeError(f"HTTP {self.status_code}")
+
+
+class _MockHypergryphSession:
+    """In-memory mock of Hypergryph auth & cloud-game HTTP endpoints."""
+
+    def __init__(self):
+        self.calls: list[dict[str, Any]] = []
+        self.dispatch_attempts: int = 0
+        self.poll_attempts: int = 0
+        self.dispatch_21002_count: int = 0
+        self.poll_21002_count: int = 0
+        self.poll_queue_count: int = 1
+        self.grant_counter: int = 0
+        self.wallet_payload: dict[str, Any] = {
+            "play_card": {"active": True, "name": "畅玩卡", "remaining_days": 15},
+            "free_minutes": 180,
+            "pay_minutes": 60,
+        }
+        self.cancelled_sessions: list[str] = []
+        self.expected_tenant = {
+            "tenant_key": "tk_endfield_prod",
+            "tenant_params": "tp_blob_xyz",
+            "host_url": "https://paas-sdk.vlinkcloud.cn",
+            "game_id": "gid_endfield_1001",
+        }
+        self.schedule_payload = {
+            "wsUrl": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
+            "gsIp": "10.20.30.40",
+            "webRtcPort": 18888,
+            "packedData": "packed-welink-data",
+            "sdpInfo": {"codec": "h264", "fps": 60},
+            "auth": "wl-auth-token",
+            "verify": "wl-verify-token",
+        }
+
+    def request(self, method: str, url: str, *, data: Any = None, headers: dict[str, str] | None = None, timeout: float = 10.0) -> _FakeHttpResponse:
+        parsed = urlsplit(url)
+        body_text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else (data or "")
+        body_json = json.loads(body_text) if body_text else None
+        self.calls.append({"method": method, "url": url, "path": parsed.path, "headers": dict(headers or {}), "body": body_json})
+
+        if parsed.path == "/api/v1/user/exchange":
+            epk_jwk = json.loads(body_json["epk_jwk"])
+            jwe = encrypt_jwe_ecdh_es(
+                json.dumps(self.expected_tenant, separators=(",", ":")).encode("utf-8"),
+                epk_jwk,
+                enc="A256GCM",
+            )
+            return _FakeHttpResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "login_session_id": "hg_cloud_sess_token_999",
+                        "vlink_tenant_data": jwe,
+                    },
+                }
+            )
+        if parsed.path == "/api/v1/user/wallet_info":
+            return _FakeHttpResponse({"code": 0, "data": self.wallet_payload})
+        if parsed.path == "/api/v1/game/node_list":
+            return _FakeHttpResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "node_list": [
+                            {"node_id": "shanghai-01", "node_name": "华东1", "delay": 18, "normal_wait_time": 10},
+                            {"node_id": "beijing-01", "node_name": "华北1", "delay": 45, "normal_wait_time": 120},
+                        ]
+                    },
+                }
+            )
+        if parsed.path == "/api/v1/session/dispatch":
+            self.dispatch_attempts += 1
+            if self.dispatch_attempts <= self.dispatch_21002_count:
+                return _FakeHttpResponse({"code": 21002, "msg": "您上次游戏的数据正在火速处理中"})
+            return _FakeHttpResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "session_id": "hg-dispatch-sid-42",
+                        "status": 1,
+                        "queuing_size": 5,
+                        "queuing_seat_no": 2,
+                        "estimated_wait_time": 15,
+                    },
+                }
+            )
+        if parsed.path.startswith("/api/v1/session/poll/"):
+            self.poll_attempts += 1
+            if self.poll_attempts <= self.poll_21002_count:
+                return _FakeHttpResponse({"code": 21002, "msg": "您上次游戏的数据正在火速处理中"})
+            if self.poll_attempts <= self.poll_21002_count + self.poll_queue_count:
+                return _FakeHttpResponse(
+                    {
+                        "code": 0,
+                        "data": {
+                            "session_id": "hg-dispatch-sid-42",
+                            "status": 1,
+                            "queuing_size": 5,
+                            "queuing_seat_no": 1,
+                            "estimated_wait_time": 5,
+                        },
+                    }
+                )
+            return _FakeHttpResponse(
+                {
+                    "code": 0,
+                    "data": {
+                        "session_id": "hg-dispatch-sid-42",
+                        "status": 2,
+                        "sdk_msg": json.dumps(self.schedule_payload),
+                    },
+                }
+            )
+        if parsed.path == "/api/v1/session/cancel":
+            self.cancelled_sessions.append(str((body_json or {}).get("session_id") or ""))
+            return _FakeHttpResponse({"code": 0, "data": {}})
+        return _FakeHttpResponse({"code": 404, "msg": "not found"}, status_code=404)
+
+    def post(self, url: str, *, json: Any = None, cookies: Any = None, headers: Any = None, timeout: float = 10.0) -> _FakeHttpResponse:
+        parsed = urlsplit(url)
+        self.calls.append({"method": "POST", "url": url, "path": parsed.path, "cookies": cookies, "headers": headers, "body": json})
+        if parsed.path == "/account/info/hg/check":
+            assert cookies and cookies.get("ACCOUNT") == "cookie-account-val"
+            return _FakeHttpResponse({"status": 0, "data": {"content": "hg_token_abc", "uid": "10086"}})
+        if parsed.path == "/user/oauth2/v2/grant":
+            self.grant_counter += 1
+            return _FakeHttpResponse(
+                {"status": 0, "data": {"code": f"oauth_code_{self.grant_counter}", "uid": "10086"}}
+            )
+        if parsed.path == "/u8/user/v1/token_by_oauth2_code":
+            return _FakeHttpResponse({"status": 0, "data": {"token": "u8_token_xyz", "uid": "u8_10086"}})
+        return _FakeHttpResponse({"status": 404}, status_code=404)
+
+    def get(self, url: str, *, timeout: float = 5.0) -> _FakeHttpResponse:
+        return _FakeHttpResponse([], status_code=200)
+
+    def close(self) -> None:
+        pass
+
+
+# ── 1. Crypto: P-256 ECDH-ES JWE decryption & X-Signature HMAC ──
+
+
+@pytest.mark.parametrize("enc_alg", ["A256GCM", "A128GCM", "A256CBC-HS512"])
+def test_ecdh_es_jwe_roundtrip_and_tamper_rejection(enc_alg: str):
+    priv_key, pub_jwk = generate_ecdh_p256_keypair()
+    assert pub_jwk["kty"] == "EC"
+    assert pub_jwk["crv"] == "P-256"
+
+    tenant_payload = {
+        "tenant_key": "tk_123456",
+        "tenant_params": "opaque_params_blob",
+        "host_url": "https://paas-sdk.vlinkcloud.cn",
+        "game_id": "endfield_cn",
+    }
+    raw = json.dumps(tenant_payload, separators=(",", ":")).encode("utf-8")
+    compact_jwe = encrypt_jwe_ecdh_es(raw, pub_jwk, enc=enc_alg)
+    assert len(compact_jwe.split(".")) == 5
+
+    decrypted = decrypt_jwe_ecdh_es(compact_jwe, priv_key)
+    assert json.loads(decrypted.decode("utf-8")) == tenant_payload
+
+    # Wrong private key must fail
+    other_priv, _ = generate_ecdh_p256_keypair()
+    with pytest.raises(Exception):
+        decrypt_jwe_ecdh_es(compact_jwe, other_priv)
+
+    # Tampered tag must fail
+    parts = compact_jwe.split(".")
+    parts[4] = ("A" if parts[4][0] != "A" else "B") + parts[4][1:]
+    with pytest.raises(Exception):
+        decrypt_jwe_ecdh_es(".".join(parts), priv_key)
+
+
+def test_hypergryph_x_signature_hmac_canonical():
+    body = {"b": 2, "a": "终末地"}
+    ts = "1734859200"
+    auth = "Bearer sess_tok_123"
+    sig = compute_hypergryph_signature("post", "/api/v1/session/dispatch?z=9&a=2&a=1", ts, auth, body)
+
+    body_str = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+    body_sha = hashlib.sha256(body_str.encode("utf-8")).hexdigest()
+    expected_msg = f"POST\n/api/v1/session/dispatch\na=1&a=2&z=9\n{ts}\n{body_sha}"
+    expected_sig = hmac.new(auth.encode("utf-8"), expected_msg.encode("utf-8"), hashlib.sha256).hexdigest()
+    assert sig == expected_sig
+
+    # Empty auth and empty body (GET without query)
+    sig_get = compute_hypergryph_signature("GET", "/api/v1/user/wallet_info", ts, "", None)
+    empty_sha = hashlib.sha256(b"").hexdigest()
+    expected_get = hmac.new(b"", f"GET\n/api/v1/user/wallet_info\n\n{ts}\n{empty_sha}".encode("utf-8"), hashlib.sha256).hexdigest()
+    assert sig_get == expected_get
+
+
+# ── 2. Config overlay transport_mode & sidecar env handling ──
+
+
+def test_config_overlay_transport_mode_defaults_and_env_overrides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for k in (
+        "OKEF_TRANSPORT_MODE",
+        "CGM_TRANSPORT_MODE",
+        "OKEF_NATIVE_SIDECAR_URL",
+        "CGM_NATIVE_SIDECAR_URL",
+        "OKEF_NATIVE_SIDECAR_TOKEN",
+        "CGM_NATIVE_SIDECAR_TOKEN",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    store = PluginSettingsStore(path=tmp_path / "headless_cloud.json")
+    cfg = store.get()
+    assert cfg["cloud"]["transport_mode"] == "browser"
+    assert cfg["cloud"]["native_sidecar_url"] == ""
+    assert cfg["cloud"]["native_sidecar_token"] == ""
+    assert validate_transport_mode("invalid") == "browser"
+
+    # Generic CGM_* env vars apply
+    monkeypatch.setenv("CGM_TRANSPORT_MODE", "native")
+    monkeypatch.setenv("CGM_NATIVE_SIDECAR_URL", "http://127.0.0.1:9225")
+    monkeypatch.setenv("CGM_NATIVE_SIDECAR_TOKEN", "super-secret-sidecar-token")
+    eff = store.get()
+    assert eff["cloud"]["transport_mode"] == "native"
+    assert eff["cloud"]["native_sidecar_url"] == "http://127.0.0.1:9225"
+    assert eff["cloud"]["native_sidecar_token"] == "super-secret-sidecar-token"
+
+    # Public settings mask the bearer token
+    pub = store.get_public()
+    assert pub["cloud"]["native_sidecar_token_set"] is True
+    assert "****" in pub["cloud"]["native_sidecar_token"]
+    assert "super-secret" not in pub["cloud"]["native_sidecar_token"]
+
+    # Game-specific OKEF_TRANSPORT_MODE overrides CGM_TRANSPORT_MODE
+    monkeypatch.setenv("OKEF_TRANSPORT_MODE", "browser")
+    assert store.get()["cloud"]["transport_mode"] == "browser"
+
+    ok_cfg = build_headless_ok_config({"browser": {}}, eff)
+    assert ok_cfg["browser"]["transport_mode"] == "native"
+    assert ok_cfg["browser"]["native_sidecar_url"] == "http://127.0.0.1:9225"
+
+
+# ── 3. HypergryphCloudHttpClient: auth, wallet, dispatch/poll, 21002 backoff, cancel ──
+
+
+def _write_test_snapshot(sessions_dir: Path, account_tag: str = "acc1") -> Path:
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    snap = {
+        "cookies": [
+            {"name": "ACCOUNT", "value": "cookie-account-val", "domain": ".hypergryph.com", "path": "/"},
+        ],
+        "origins": [
+            {
+                "origin": "https://endfield.hypergryph.com",
+                "localStorage": [
+                    {"name": "hg_sdk_device_id", "value": "dev-id-999"},
+                    {"name": "hg_sdk_device_token", "value": "dev-tok-888"},
+                ],
+            }
+        ],
+    }
+    out = sessions_dir / f"{account_tag}.json"
+    out.write_text(json.dumps(snap), encoding="utf-8")
+    return out
+
+
+def test_hypergryph_http_client_auth_dispatch_21002_backoff_and_cancel(tmp_path: Path):
+    _write_test_snapshot(tmp_path, "acc1")
+    fake_sess = _MockHypergryphSession()
+    fake_sess.dispatch_21002_count = 1
+    fake_sess.poll_21002_count = 1
+    fake_sess.poll_queue_count = 1
+
+    client = HypergryphCloudHttpClient(account_tag="acc1", sessions_dir=tmp_path, session=fake_sess)
+    auth_res = client.authenticate()
+    assert auth_res["login_session_id"] == "hg_cloud_sess_token_999"
+    assert auth_res["tenant_key"] == "tk_endfield_prod"
+    assert auth_res["game_id"] == "gid_endfield_1001"
+    assert client.device_id == "dev-id-999"
+    assert client.device_token == "dev-tok-888"
+
+    # Verify X-Signature & Bearer header were sent on wallet_info
+    quota = client.get_wallet_info()
+    assert quota["checked"] is True
+    assert quota["has_pass"] is True
+    assert quota["can_play"] is True
+    assert quota["exhausted"] is False
+    wallet_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/wallet_info"][-1]
+    assert wallet_call["headers"]["Authorization"] == "Bearer hg_cloud_sess_token_999"
+    assert len(wallet_call["headers"]["X-Signature"]) == 64
+
+    # Dispatch + poll with 21002 backoff on both steps
+    queue_updates: list[dict[str, Any]] = []
+    welink = client.dispatch_and_wait(
+        timeout=30.0,
+        poll_interval=0.01,
+        backoff_21002=0.01,
+        on_queue_update=queue_updates.append,
+    )
+    assert fake_sess.dispatch_attempts == 2
+    assert fake_sess.poll_attempts == 3
+    assert len(queue_updates) >= 2
+    assert welink["gs_ip"] == "10.20.30.40"
+    assert welink["webrtc_port"] == 18888
+    assert welink["gs_url"] == "ws://10.20.30.40:18888"
+    assert welink["packed_data"] == "packed-welink-data"
+    assert welink["auth"] == "wl-auth-token"
+    assert welink["verify"] == "wl-verify-token"
+
+    # Test cancel on stop_event during poll
+    fake_sess2 = _MockHypergryphSession()
+    fake_sess2.poll_queue_count = 100
+    client2 = HypergryphCloudHttpClient(account_tag="acc1", sessions_dir=tmp_path, session=fake_sess2)
+    client2.authenticate()
+    stop_ev = threading.Event()
+
+    def _trigger_stop(_q: dict[str, Any]) -> None:
+        stop_ev.set()
+
+    with pytest.raises(RuntimeError, match="取消"):
+        client2.dispatch_and_wait(timeout=10.0, poll_interval=0.01, stop_event=stop_ev, on_queue_update=_trigger_stop)
+    assert "hg-dispatch-sid-42" in fake_sess2.cancelled_sessions
+
+
+def test_hypergryph_http_client_missing_snapshot_raises_login_required(tmp_path: Path):
+    client = HypergryphCloudHttpClient(account_tag="missing_acc", sessions_dir=tmp_path)
+    with pytest.raises(CloudLoginRequiredError):
+        client.authenticate()
+
+
+# ── 4. Sidecar integration: CGMF/BGR24/JPEG/PNG capture, Input ops, GameData RPC, Watchdog ──
+
+
+def test_cgmf_binary_parser_both_endian_magics():
+    img = np.arange(12 * 16 * 3, dtype=np.uint8).reshape((12, 16, 3))
+    for magic in (CGMF_MAGIC_BYTES_BE, CGMF_MAGIC_BYTES_LE):
+        pkt = _pack_cgmf(img, seq=7, magic=magic)
+        frame, w, h, seq = parse_cgmf_frame(pkt)
+        assert (w, h, seq) == (16, 12, 7)
+        assert np.array_equal(frame, img)
+
+
+def test_native_capture_interaction_gamedata_rpc_and_watchdog(mock_sidecar: MockSidecarServer, tmp_path: Path):
+    _write_test_snapshot(tmp_path, "acc1")
+    fake_sess = _MockHypergryphSession()
+    http_client = HypergryphCloudHttpClient(account_tag="acc1", sessions_dir=tmp_path, session=fake_sess)
+    http_client.authenticate()
+
+    exit_ev = threading.Event()
+    cap = NativeStreamCaptureMethod(
+        {
+            "resolution": (1920, 1080),
+            "account_tag": "acc1",
+            "native_sidecar_url": mock_sidecar.base_url,
+            "native_sidecar_token": mock_sidecar.token,
+            "max_capture_fps": 0,  # disable throttle for rapid unit test checks
+        },
+        exit_ev,
+    )
+    welink_cfg = {
+        "ws_url": "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy",
+        "gs_url": "ws://10.20.30.40:18888",
+        "gs_ip": "10.20.30.40",
+        "webrtc_port": 18888,
+        "isp_url": "https://paas-sdk.vlinkcloud.cn",
+        "packed_data": "packed",
+        "sdp_info": {},
+        "auth": "a",
+        "verify": "v",
+    }
+
+    cap.start_session(welink_cfg, game_data_handler=http_client.handle_game_data_event, connect_timeout=5.0)
+    assert cap.connected()
+    assert len(mock_sidecar.created_sessions) == 1
+    assert mock_sidecar.created_sessions[0]["body"]["game_id"] == "okef"
+    assert mock_sidecar.created_sessions[0]["body"]["protocol"] == "welink"
+    assert mock_sidecar.created_sessions[0]["body"]["enable_audio"] is False
+
+    # 1) Test in-band RequestLaunchInfo, RequestLogin, GetSafeArea over WS /events -> POST /game_data
+    mock_sidecar.push_event({"type": "game_data", "key": "RequestLaunchInfo", "eventId": 101, "payload": "{}"})
+    mock_sidecar.push_event({"type": "game_data", "key": "RequestLogin", "eventId": 102, "payload": "{}"})
+    mock_sidecar.push_event({"type": "game_data", "key": "GetSafeArea", "eventId": 103, "payload": "{}"})
+
+    deadline = time.monotonic() + 5.0
+    while len(mock_sidecar.game_data_posts) < 3 and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert len(mock_sidecar.game_data_posts) == 3
+    by_key = {item["key"]: json.loads(item["payload"]) for item in mock_sidecar.game_data_posts}
+    assert "OnRequestLaunchInfo" in by_key
+    assert by_key["OnRequestLaunchInfo"]["eventId"] == 101
+    assert by_key["OnRequestLaunchInfo"]["data"]["loginInfo"]["msg"]["isSuc"] is True
+    assert by_key["OnRequestLaunchInfo"]["data"]["loginInfo"]["msg"]["code"].startswith("oauth_code_")
+
+    assert "OnLoginResult" in by_key
+    assert by_key["OnLoginResult"]["eventId"] == 102
+    assert by_key["OnLoginResult"]["data"]["code"] == 0
+    assert by_key["OnLoginResult"]["data"]["msg"]["isSuc"] is True
+
+    assert "OnGetSafeArea" in by_key
+    assert by_key["OnGetSafeArea"]["eventId"] == 103
+    assert by_key["OnGetSafeArea"]["data"]["displayResolution"] == {"width": 1920, "height": 1080}
+
+    # 2) Test BGR24 HTTP capture, CGMF WS capture, JPEG preview, PNG encode
+    bgr = cap.capture_bgr()
+    assert bgr is not None and bgr.shape == (36, 64, 3)
+    assert np.array_equal(bgr, mock_sidecar.frame_bgr)
+
+    ws_frame = cap.fetch_frame_via_ws(timeout=3.0)
+    assert ws_frame is not None and np.array_equal(ws_frame, mock_sidecar.frame_bgr)
+
+    jpg = cap.capture_jpeg(quality=75, width=1280)
+    assert jpg == mock_sidecar.frame_jpg
+
+    png = cap.capture_png()
+    assert png is not None and png.startswith(b"\x89PNG\r\n\x1a\n")
+
+    # 3) Test NativeStreamInteraction all input ops
+    inter = NativeStreamInteraction(cap)
+    inter.move(300, 400)
+    inter.click(500, 600, down_time=0.02, key="left")
+    inter.mouse_down(510, 610, key="right")
+    inter.mouse_up("right")
+    inter.scroll(640, 360, 3)
+    inter.scroll(640, 360, -2)
+    inter.send_key_down("lshift")
+    inter.send_key("esc", down_time=0.06)
+    inter.send_key_up("lshift")
+    assert inter.send_mouse_delta(50, -20, steps=2, delay=0.0) is True
+    assert inter.smooth_drag((100, 100), (200, 200), duration=0.02) is True
+
+    ops = [item["op"] for item in mock_sidecar.inputs]
+    assert "mouse_move" in ops
+    assert "mouse_click" in ops
+    assert "mouse_down" in ops
+    assert "mouse_up" in ops
+    assert "mouse_wheel" in ops
+    assert "key_down" in ops
+    assert "key_press" in ops
+    assert "key_up" in ops
+    assert "mouse_move_rel" in ops
+
+    wheel_ops = [item for item in mock_sidecar.inputs if item["op"] == "mouse_wheel"]
+    assert wheel_ops[0]["delta"] == 120 and wheel_ops[0]["ticks"] == 3
+    assert wheel_ops[1]["delta"] == -120 and wheel_ops[1]["ticks"] == 2
+
+    rel_ops = [item for item in mock_sidecar.inputs if item["op"] == "mouse_move_rel"]
+    assert sum(item["dx"] for item in rel_ops) == 50
+    assert sum(item["dy"] for item in rel_ops) == -20
+
+    # 4) Healthy session check
+    health_ok = cap.check_runtime_session_health()
+    assert health_ok["healthy"] is True
+
+    # 5) Session-ended watchdog via sidecar status
+    mock_sidecar.session_state = "ended"
+    mock_sidecar.ended_reason = "kicked_other_device"
+    health_bad = cap.check_runtime_session_health()
+    assert health_bad["healthy"] is False
+    assert health_bad["kind"] == "session_ended"
+    assert "kicked_other_device" in health_bad["marker"]
+
+    # 6) Close sends DELETE /api/sessions/{id}
+    sid = cap.session_id
+    cap.close()
+    assert sid in mock_sidecar.deleted_sessions
+    assert not cap.connected()
+
+
+def test_native_watchdog_detects_async_session_ended_event(mock_sidecar: MockSidecarServer):
+    exit_ev = threading.Event()
+    cap = NativeStreamCaptureMethod(
+        {
+            "resolution": (1920, 1080),
+            "account_tag": "acc1",
+            "native_sidecar_url": mock_sidecar.base_url,
+            "native_sidecar_token": mock_sidecar.token,
+        },
+        exit_ev,
+    )
+    ended_reasons: list[str] = []
+    cap.start_session(
+        {"ws_url": "wss://x", "gs_url": "ws://1.2.3.4:1", "gs_ip": "1.2.3.4", "webrtc_port": 1, "isp_url": "https://x", "packed_data": "", "sdp_info": {}, "auth": "", "verify": ""},
+        on_session_ended=ended_reasons.append,
+        connect_timeout=5.0,
+    )
+    mock_sidecar.push_event({"type": "session_ended", "ended_reason": "idle_timeout"})
+    deadline = time.monotonic() + 3.0
+    while not ended_reasons and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert ended_reasons == ["idle_timeout"]
+    health = cap.check_runtime_session_health()
+    assert health["healthy"] is False
+    assert health["kind"] == "session_ended"
+    assert health["marker"] == "idle_timeout"
+
+    # Also verify fallback to payload when reason/ended_reason are omitted
+    cap._handle_sidecar_event({"type": "session_ended", "payload": "KickOut"})
+    assert cap._ended_reason == "KickOut"
+    cap.close()
+
+
+# ── 5. Runtime integration: default browser mode, unreachable sidecar fallback, native task run ──
+
+
+def test_runtime_transport_mode_fallback_to_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture):
+    for k in ("OKEF_TRANSPORT_MODE", "CGM_TRANSPORT_MODE", "OKEF_NATIVE_SIDECAR_URL", "CGM_NATIVE_SIDECAR_URL", "OKEF_NATIVE_SIDECAR_TOKEN", "CGM_NATIVE_SIDECAR_TOKEN"):
+        monkeypatch.delenv(k, raising=False)
+
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+
+    # Default is browser
+    assert rt._resolve_task_transport_mode() == ("browser", "", "")
+
+    # Native requested but URL empty -> logs WARNING & falls back to browser
+    monkeypatch.setenv("OKEF_TRANSPORT_MODE", "native")
+    with caplog.at_level(logging.WARNING, logger="headless_cloud.runtime"):
+        mode, url, tok = rt._resolve_task_transport_mode()
+    assert mode == "browser"
+    assert url == ""
+    assert tok == ""
+    assert any("falling back to 'browser'" in rec.message for rec in caplog.records)
+
+    # Native requested but sidecar unreachable -> logs WARNING & falls back to browser
+    caplog.clear()
+    dead_port = _pick_free_port()
+    monkeypatch.setenv("CGM_NATIVE_SIDECAR_URL", f"http://127.0.0.1:{dead_port}")
+    with caplog.at_level(logging.WARNING, logger="headless_cloud.runtime"):
+        mode2, _, _ = rt._resolve_task_transport_mode()
+    assert mode2 == "browser"
+    assert any("unreachable" in rec.message for rec in caplog.records)
+
+
+def test_runtime_native_mode_runs_task_browserless_and_cleans_up(
+    mock_sidecar: MockSidecarServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    configs_dir = tmp_path / "configs"
+    logs_dir = tmp_path / "logs"
+    _write_test_snapshot(configs_dir / "cloud_sessions", "acc1")
+
+    monkeypatch.setenv("OKEF_TRANSPORT_MODE", "native")
+    monkeypatch.setenv("CGM_NATIVE_SIDECAR_URL", mock_sidecar.base_url)
+    monkeypatch.setenv("CGM_NATIVE_SIDECAR_TOKEN", mock_sidecar.token)
+
+    rt = HeadlessRuntime(configs_dir=configs_dir, logs_dir=logs_dir)
+    assert rt._resolve_task_transport_mode() == ("native", mock_sidecar.base_url, mock_sidecar.token)
+    assert rt._should_isolate_task_worker() is False
+
+    # Fail test if Chromium browser start is ever touched in native mode!
+    def _forbid_browser(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("ensure_browser_started must NOT be called in native mode!")
+
+    monkeypatch.setattr(rt, "ensure_browser_started", _forbid_browser)
+    monkeypatch.setattr(rt, "bootstrap", lambda: {})
+
+    fake_hg_sess = _MockHypergryphSession()
+    fake_hg_sess.poll_queue_count = 0
+
+    orig_start_native = rt._start_native_task_session
+
+    def _patched_start_native(*, account_tag: str, sidecar_url: str, sidecar_token: str):
+        cap, native_cloud = orig_start_native(
+            account_tag=account_tag,
+            sidecar_url=sidecar_url,
+            sidecar_token=sidecar_token,
+        )
+        native_cloud.http_client._session = fake_hg_sess
+        native_cloud.http_client._owns_session = False
+        return cap, native_cloud
+
+    monkeypatch.setattr(rt, "_start_native_task_session", _patched_start_native)
+
+    executed: list[tuple[str, Any, Any]] = []
+
+    class _DummyOk:
+        pass
+
+    monkeypatch.setattr(rt, "ensure_ok_initialized", lambda: _DummyOk())
+
+    def _fake_exec(ok_inst: Any, selector: str | int) -> None:
+        assert isinstance(rt._browser_capture, NativeStreamCaptureMethod)
+        assert rt._browser_capture.connected()
+        assert rt._active_transport_mode == "native"
+        st = rt.get_cloud_status(live=False)
+        assert st["transport_mode"] == "native"
+        assert st["state"] == "in_game"
+        executed.append((str(selector), rt._browser_capture, rt._native_cloud))
+
+    monkeypatch.setattr(rt, "_execute_single_ok_task", _fake_exec)
+
+    rc = rt.run_tasks_blocking(["DailyTask"], account_tag="acc1", exit_browser_after=True, notify=False)
+    assert rc == EXIT_OK
+    assert len(executed) == 1
+    assert rt.task_status["last_result"] == "success"
+    assert rt.task_status["cloud_quota"]["has_pass"] is True
+    # Session deleted cleanly after task finish
+    assert len(mock_sidecar.deleted_sessions) == 1
+    assert rt._native_cloud is None
+    assert rt._browser_capture is None
+    assert rt._active_transport_mode == "browser"
+
+
+def test_native_cloud_session_manager_aborts_on_exhausted_quota(mock_sidecar: MockSidecarServer, tmp_path: Path):
+    _write_test_snapshot(tmp_path, "acc_empty")
+    fake_sess = _MockHypergryphSession()
+    fake_sess.wallet_payload = {
+        "play_card": {"active": False},
+        "free_minutes": 0,
+        "pay_minutes": 0,
+    }
+    http_client = HypergryphCloudHttpClient(account_tag="acc_empty", sessions_dir=tmp_path, session=fake_sess)
+    cap = NativeStreamCaptureMethod(
+        {
+            "resolution": (1920, 1080),
+            "account_tag": "acc_empty",
+            "native_sidecar_url": mock_sidecar.base_url,
+            "native_sidecar_token": mock_sidecar.token,
+        },
+        threading.Event(),
+    )
+    mgr = NativeCloudSessionManager(capture=cap, http_client=http_client, settings_getter=lambda: {"cloud": {}})
+
+    with pytest.raises(CloudPlaytimeExhaustedError) as exc_info:
+        mgr.enter_game(account_tag="acc_empty")
+    assert exc_info.value.cloud_quota["exhausted"] is True
+    # Should NEVER have dispatched or opened a sidecar session
+    assert len(mock_sidecar.created_sessions) == 0
+    cap.close()
+
+
+def test_hooks_preserve_native_capture_and_route_mouse_ops(mock_sidecar: MockSidecarServer):
+    from plugins.headless_cloud.hooks import install_hooks, uninstall_hooks
+
+    exit_ev = threading.Event()
+    cap = NativeStreamCaptureMethod(
+        {
+            "resolution": (1920, 1080),
+            "account_tag": "acc1",
+            "native_sidecar_url": mock_sidecar.base_url,
+            "native_sidecar_token": mock_sidecar.token,
+        },
+        exit_ev,
+    )
+    cap.start_session(
+        {"ws_url": "wss://x", "gs_url": "ws://1.2.3.4:1", "gs_ip": "1.2.3.4", "webrtc_port": 1, "isp_url": "https://x", "packed_data": "", "sdp_info": {}, "auth": "", "verify": ""},
+        connect_timeout=5.0,
+    )
+
+    try:
+        installed = install_hooks(capture_getter=lambda: cap)
+        assert installed.get("device_manager") is True
+        assert installed.get("ef_mouse") is True
+
+        from ok.device.DeviceManager import DeviceManager
+        import src.interaction.Mouse as ef_mouse
+
+        class _FakeDm:
+            def __init__(self):
+                self.browser_config = {"url": "https://endfield.hypergryph.com/cloud", "resolution": (1920, 1080)}
+                self.device_dict: dict[str, Any] = {}
+                self.config: dict[str, Any] = {"preferred": "browser"}
+                self.capture_method = cap
+                self.interaction = None
+                self.exit_event = exit_ev
+                self.global_config = None
+
+            def get_preferred_device(self):
+                return self.device_dict.get("browser")
+
+        dm = _FakeDm()
+        DeviceManager.update_browser_device(dm)
+        assert dm.device_dict["browser"]["connected"] is True
+
+        DeviceManager.do_start(dm, notify=False)
+        # Must keep the NativeStreamCaptureMethod and attach NativeStreamInteraction
+        assert dm.capture_method is cap
+        assert isinstance(dm.interaction, NativeStreamInteraction)
+
+        # Mouse hook routes relative delta & clicks straight to sidecar
+        assert ef_mouse.active_and_send_mouse_delta(1, dx=30, dy=-10, steps=2, delay=0.0) is True
+        ef_mouse.click_down(1, 400, 300, key="left")
+        ef_mouse.click_up(1, key="left")
+        ops = [item["op"] for item in mock_sidecar.inputs]
+        assert "mouse_move_rel" in ops
+        assert "mouse_down" in ops
+        assert "mouse_up" in ops
+    finally:
+        uninstall_hooks()
+        cap.close()
+
+
+def test_runtime_browser_mode_default_stays_untouched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    for k in (
+        "OKEF_TRANSPORT_MODE",
+        "CGM_TRANSPORT_MODE",
+        "OKEF_NATIVE_SIDECAR_URL",
+        "CGM_NATIVE_SIDECAR_URL",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    rt = HeadlessRuntime(configs_dir=tmp_path / "configs", logs_dir=tmp_path / "logs")
+    calls: list[str] = []
+
+    monkeypatch.setattr(rt, "ensure_browser_started", lambda **kw: calls.append("browser_start") or {"state": "in_game"})
+    monkeypatch.setattr(rt.cloud, "enter_game", lambda **kw: calls.append("browser_enter") or {"ok": True, "state": "in_game"})
+    monkeypatch.setattr(rt, "ensure_ok_initialized", lambda: object())
+    monkeypatch.setattr(rt, "_execute_single_ok_task", lambda ok_inst, sel: calls.append(f"exec:{sel}"))
+    monkeypatch.setattr(rt, "shutdown_ok", lambda: calls.append("shutdown_ok"))
+    monkeypatch.setattr(rt, "stop_browser", lambda **kw: calls.append("stop_browser"))
+
+    rc = rt.run_tasks_blocking(["DailyTask"], account_tag="default", exit_browser_after=True, notify=False)
+    assert rc == EXIT_OK
+    assert calls[:3] == ["browser_start", "browser_enter", "exec:DailyTask"]
+    assert rt._native_cloud is None
+    assert rt._active_transport_mode == "browser"
+

@@ -15,12 +15,14 @@ from typing import Any, Callable
 from plugins.headless_cloud import ServerMaintenanceError
 from plugins.headless_cloud.browser_interaction import EfBrowserInteraction
 from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+from plugins.headless_cloud.native_stream import NativeStreamCaptureMethod, NativeStreamInteraction
 
 logger = logging.getLogger("headless_cloud.hooks")
 
+_CAPTURE_CLASSES = (HeadlessBrowserCaptureMethod, NativeStreamCaptureMethod)
 _ORIGINALS: dict[tuple[Any, str], Any] = {}
 _ACTIVE = False
-_ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None = None
+_ACTIVE_CAPTURE_GETTER: Callable[[], Any] | None = None
 
 # Narrow grayscale fallback bounds for tiny icons (e.g. 17x13 fL.give_gift) whose
 # 4:2:0 WebRTC chroma subsampling degrades BGR TM_CCOEFF_NORMED from ~0.82 to ~0.78.
@@ -113,7 +115,7 @@ def are_hooks_installed() -> bool:
     return _ACTIVE
 
 
-def _get_active_capture() -> HeadlessBrowserCaptureMethod | None:
+def _get_active_capture() -> Any:
     if _ACTIVE_CAPTURE_GETTER is not None:
         try:
             cap = _ACTIVE_CAPTURE_GETTER()
@@ -125,7 +127,7 @@ def _get_active_capture() -> HeadlessBrowserCaptureMethod | None:
         from ok import og
 
         cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
-        if isinstance(cm, HeadlessBrowserCaptureMethod):
+        if isinstance(cm, _CAPTURE_CLASSES):
             return cm
     except Exception:
         pass
@@ -247,7 +249,7 @@ def install_hooks(
             width, height = self_dm.browser_config.get("resolution", (1920, 1080))
             nick = self_dm.browser_config.get("nick", "云·终末地 (Headless)")
             connected = False
-            if isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
+            if isinstance(self_dm.capture_method, _CAPTURE_CLASSES):
                 connected = self_dm.capture_method.connected()
             self_dm.device_dict["browser"] = {
                 "address": self_dm.browser_config.get("url"),
@@ -267,6 +269,22 @@ def install_hooks(
                 preferred = self_dm.device_dict["browser"]
 
             if preferred and preferred.get("device") == "browser":
+                if isinstance(self_dm.capture_method, NativeStreamCaptureMethod):
+                    if not isinstance(self_dm.interaction, NativeStreamInteraction):
+                        self_dm.interaction = NativeStreamInteraction(self_dm.capture_method)
+                    else:
+                        self_dm.interaction.capture = self_dm.capture_method
+                    if not self_dm.capture_method.connected():
+                        self_dm.capture_method.start_browser()
+                    preferred["connected"] = self_dm.capture_method.connected()
+                    if notify:
+                        try:
+                            from ok.core.events import communicate
+
+                            communicate.adb_devices.emit(True)
+                        except Exception:
+                            pass
+                    return None
                 created_new = False
                 if not isinstance(self_dm.capture_method, HeadlessBrowserCaptureMethod):
                     if self_dm.capture_method is not None:
@@ -329,7 +347,13 @@ def install_hooks(
 
             self_sc._last_headless_device_error = ""
             cm = getattr(getattr(og, "device_manager", None), "capture_method", None)
-            if isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
+            if isinstance(cm, NativeStreamCaptureMethod):
+                if not cm.connected():
+                    msg = "Native WebRTC stream session is not connected"
+                    self_sc._last_headless_device_error = msg
+                    logger.error(msg)
+                    return msg
+            elif isinstance(cm, HeadlessBrowserCaptureMethod) and not cm.connected():
                 try:
                     cm.start_browser()
                 except Exception as start_err:
