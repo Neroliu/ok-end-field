@@ -37,6 +37,7 @@ from plugins.headless_cloud.native_stream import (
     NativeCloudSessionManager,
     NativeStreamCaptureMethod,
     NativeStreamInteraction,
+    _parse_wallet_to_cloud_quota,
     build_welink_client_sdp_info,
     compute_hypergryph_signature,
     decrypt_jwe_ecdh_es,
@@ -333,6 +334,9 @@ class _MockHypergryphSession:
         self.calls.append({"method": method, "url": url, "path": parsed.path, "headers": dict(headers or {}), "body": body_json})
 
         if parsed.path == "/api/v1/user/exchange":
+            assert isinstance(body_json["static_properties"], str), (
+                f"static_properties must be a JSON string for proto unmarshal, got {type(body_json['static_properties'])}"
+            )
             epk_jwk = json.loads(body_json["epk_jwk"])
             jwe = encrypt_jwe_ecdh_es(
                 json.dumps(self.expected_tenant, separators=(",", ":")).encode("utf-8"),
@@ -572,6 +576,18 @@ def test_hypergryph_http_client_auth_dispatch_21002_backoff_and_cancel(tmp_path:
     assert auth_res["game_id"] == "gid_endfield_1001"
     assert client.device_id == "dev-id-999"
     assert client.device_token == "dev-tok-888"
+
+    # Verify /api/v1/user/exchange sent static_properties as a JSON string (proto string field)
+    exchange_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    raw_static_props = exchange_call["body"]["static_properties"]
+    assert isinstance(raw_static_props, str)
+    parsed_static_props = json.loads(raw_static_props)
+    assert parsed_static_props["#channel1"] == "1"
+    assert parsed_static_props["#channel2"] == "87101098"
+    assert parsed_static_props["#is_cloudgame_client"] is True
+    assert parsed_static_props["platform"] == "web"
+    assert parsed_static_props["device_id"] == "dev-id-999"
+    assert parsed_static_props["device_token"] == "dev-tok-888"
 
     # Verify X-Signature & Bearer header were sent on wallet_info
     quota = client.get_wallet_info()
@@ -1458,5 +1474,150 @@ def test_native_gamedata_handles_keyed_unkeyed_and_proto_ready(mock_sidecar: Moc
         assert by_key["OnGetSafeArea"]["data"]["displayResolution"] == {"width": 1920, "height": 1080}
     finally:
         cap.close()
+
+
+def test_exchange_static_properties_string_and_overrides(tmp_path: Path):
+    """Verify /api/v1/user/exchange always sends static_properties as a proto string field."""
+    _write_test_snapshot(tmp_path, "acc_ex")
+    fake_sess = _MockHypergryphSession()
+    client = HypergryphCloudHttpClient(account_tag="acc_ex", sessions_dir=tmp_path, session=fake_sess)
+    client.load_persisted_session()
+
+    # 1) Default dict serialization includes required live channel properties
+    client.exchange_cloud_session("hg_tok_1", "u8_tok_1")
+    ex1 = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    assert isinstance(ex1["body"]["static_properties"], str)
+    props1 = json.loads(ex1["body"]["static_properties"])
+    assert props1["#channel1"] == "1"
+    assert props1["#channel2"] == "87101098"
+    assert props1["#is_cloudgame_client"] is True
+    assert props1["device_id"] == "dev-id-999"
+    assert props1["device_token"] == "dev-tok-888"
+
+    # 2) Custom dict merges into serialized JSON string
+    client.exchange_cloud_session("hg_tok_1", "u8_tok_1", static_properties={"custom_k": "v1"})
+    ex2 = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    assert isinstance(ex2["body"]["static_properties"], str)
+    props2 = json.loads(ex2["body"]["static_properties"])
+    assert props2["#channel1"] == "1"
+    assert props2["#channel2"] == "87101098"
+    assert props2["#is_cloudgame_client"] is True
+    assert props2["custom_k"] == "v1"
+
+    # 3) Explicit JSON string is forwarded verbatim
+    raw_str = '{"#channel1":"1","#channel2":"87101098","#is_cloudgame_client":true}'
+    client.exchange_cloud_session("hg_tok_1", "u8_tok_1", static_properties=raw_str)
+    ex3 = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    assert ex3["body"]["static_properties"] == raw_str
+
+
+def test_parse_wallet_to_cloud_quota_live_and_legacy_schemas():
+    """Verify _parse_wallet_to_cloud_quota parses live GET /api/v1/user/wallet_info schema & legacy flat keys."""
+    now = 1_760_000_000
+
+    # 1) Active play_card_info (takes priority over trial_card_info) + free/paid seconds
+    q_play = _parse_wallet_to_cloud_quota(
+        {
+            "play_card_info": {"expire_time_seconds": now + 5 * 86400 + 3 * 3600 + 45},
+            "trial_card_info": {"expire_time_seconds": now + 2 * 86400},
+            "free_time_info": {"left_time_seconds": 3659},  # floor(3659/60) = 60 min
+            "pay_time_info": {"left_time_seconds": 1800},   # 30 min
+        },
+        now_ts=now,
+    )
+    assert q_play["checked"] is True
+    assert q_play["has_pass"] is True
+    assert q_play["pass_name"] == "畅玩卡"
+    assert q_play["pass_days_left"] == 5
+    assert q_play["pass_expire_text"] == "剩余5天3小时"
+    assert q_play["free_minutes"] == 60
+    assert q_play["paid_minutes"] == 30
+    assert q_play["remaining_minutes"] == 90
+    assert q_play["can_play"] is True
+    assert q_play["exhausted"] is False
+
+    # 2) Expired play_card_info + active trial_card_info (< 1 hour) + 0 playtime -> NOT exhausted
+    q_trial = _parse_wallet_to_cloud_quota(
+        {
+            "play_card_info": {"expire_time_seconds": now - 10},
+            "trial_card_info": {"expire_time_seconds": now + 1800},
+            "free_time_info": {"left_time_seconds": 0},
+            "pay_time_info": {"left_time_seconds": 0},
+        },
+        now_ts=now,
+    )
+    assert q_trial["checked"] is True
+    assert q_trial["has_pass"] is True
+    assert q_trial["pass_name"] == "体验卡"
+    assert q_trial["pass_days_left"] == 0
+    assert q_trial["pass_expire_text"] == "剩余不到1小时"
+    assert q_trial["remaining_minutes"] == 0
+    assert q_trial["can_play"] is True
+    assert q_trial["exhausted"] is False
+
+    # 3) Expired passes + free/paid time only (including < 60s anti-false-exhaustion clamp to 1 min)
+    q_time = _parse_wallet_to_cloud_quota(
+        {
+            "play_card_info": {"expire_time_seconds": 0},
+            "trial_card_info": {"expire_time_seconds": now - 60},
+            "free_time_info": {"left_time_seconds": 45},
+            "pay_time_info": {"left_time_seconds": 7200},
+        },
+        now_ts=now,
+    )
+    assert q_time["checked"] is True
+    assert q_time["has_pass"] is False
+    assert q_time["free_minutes"] == 1
+    assert q_time["paid_minutes"] == 120
+    assert q_time["remaining_minutes"] == 121
+    assert q_time["can_play"] is True
+    assert q_time["exhausted"] is False
+
+    # 4) Expired passes + 0 free/paid seconds -> exhausted=True
+    q_zero = _parse_wallet_to_cloud_quota(
+        {
+            "play_card_info": {"expire_time_seconds": now - 1},
+            "trial_card_info": {"expire_time_seconds": 0},
+            "free_time_info": {"left_time_seconds": 0},
+            "pay_time_info": {"left_time_seconds": 0},
+        },
+        now_ts=now,
+    )
+    assert q_zero["checked"] is True
+    assert q_zero["has_pass"] is False
+    assert q_zero["remaining_minutes"] == 0
+    assert q_zero["can_play"] is False
+    assert q_zero["exhausted"] is True
+
+    # 5) Proto3 zero-elided empty sub-objects -> exhausted=True
+    q_proto_empty = _parse_wallet_to_cloud_quota(
+        {
+            "play_card_info": {},
+            "trial_card_info": {},
+            "free_time_info": {},
+            "pay_time_info": {},
+        },
+        now_ts=now,
+    )
+    assert q_proto_empty["checked"] is True
+    assert q_proto_empty["has_pass"] is False
+    assert q_proto_empty["remaining_minutes"] == 0
+    assert q_proto_empty["exhausted"] is True
+
+    # 6) Legacy flat schema stays backward-compatible
+    q_legacy = _parse_wallet_to_cloud_quota(
+        {
+            "play_card": {"active": True, "name": "畅玩卡", "remaining_days": 15},
+            "free_minutes": 180,
+            "pay_minutes": 60,
+        },
+        now_ts=now,
+    )
+    assert q_legacy["checked"] is True
+    assert q_legacy["has_pass"] is True
+    assert q_legacy["pass_days_left"] == 15
+    assert q_legacy["remaining_minutes"] == 240
+    assert q_legacy["exhausted"] is False
+
 
 

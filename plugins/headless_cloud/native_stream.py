@@ -590,7 +590,7 @@ class CgmSidecarHttpClient:
 # ── Pure-HTTP Hypergryph Cloud Control Plane Client ──
 
 
-def _parse_wallet_to_cloud_quota(wallet: dict[str, Any]) -> dict[str, Any]:
+def _parse_wallet_to_cloud_quota(wallet: dict[str, Any], *, now_ts: float | None = None) -> dict[str, Any]:
     """Convert Hypergryph ``GET /api/v1/user/wallet_info`` payload into unified ``cloud_quota`` schema."""
     quota = default_cloud_quota(supported=True)
     if not isinstance(wallet, dict):
@@ -605,8 +605,17 @@ def _parse_wallet_to_cloud_quota(wallet: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return None
 
-    # Support both flat fields (free_minutes/pay_minutes/play_card/trial_play_card)
-    # and nested balances list/dicts returned across API revisions.
+    def _seconds_to_minutes(sec: int | None) -> int | None:
+        if sec is None:
+            return None
+        if sec <= 0:
+            return 0
+        # Match live web UI's Math.floor(sec / 60) for >= 60s, while keeping 1 min
+        # for 0 < sec < 60 so remaining_minutes == 0 never falsely flags exhaustion.
+        return max(1, sec // 60)
+
+    # Support live nested wallet_info schema (free_time_info/pay_time_info/play_card_info/trial_card_info)
+    # as well as legacy flat fields (free_minutes/pay_minutes/play_card/trial_play_card).
     free_min = _int_or_none(
         wallet.get("free_minutes")
         if wallet.get("free_minutes") is not None
@@ -621,6 +630,39 @@ def _parse_wallet_to_cloud_quota(wallet: dict[str, Any]) -> dict[str, Any]:
             else wallet.get("payMinutes")
         )
     )
+    if free_min is None:
+        free_info = (
+            wallet.get("free_time_info")
+            if isinstance(wallet.get("free_time_info"), dict)
+            else wallet.get("freeTimeInfo")
+        )
+        if isinstance(free_info, dict):
+            raw_sec = (
+                free_info.get("left_time_seconds")
+                if free_info.get("left_time_seconds") is not None
+                else free_info.get("leftTimeSeconds")
+            )
+            if raw_sec is not None:
+                free_min = _seconds_to_minutes(_int_or_none(raw_sec))
+            elif not free_info:
+                free_min = 0
+    if paid_min is None:
+        pay_info = (
+            wallet.get("pay_time_info")
+            if isinstance(wallet.get("pay_time_info"), dict)
+            else wallet.get("payTimeInfo")
+        )
+        if isinstance(pay_info, dict):
+            raw_sec = (
+                pay_info.get("left_time_seconds")
+                if pay_info.get("left_time_seconds") is not None
+                else pay_info.get("leftTimeSeconds")
+            )
+            if raw_sec is not None:
+                paid_min = _seconds_to_minutes(_int_or_none(raw_sec))
+            elif not pay_info:
+                paid_min = 0
+
     if free_min is None and wallet.get("free_seconds") is not None:
         sec = _int_or_none(wallet.get("free_seconds"))
         free_min = 0 if sec == 0 else ((sec + 59) // 60 if sec is not None else None)
@@ -638,40 +680,76 @@ def _parse_wallet_to_cloud_quota(wallet: dict[str, Any]) -> dict[str, Any]:
     pass_days_left: int | None = None
     pass_expire_text = ""
 
+    now_sec = int(time.time() if now_ts is None else now_ts)
+    saw_live_card_info = False
     for card_key, label in (
-        ("play_card", "畅玩卡"),
-        ("playCard", "畅玩卡"),
-        ("trial_play_card", "体验卡"),
-        ("trialPlayCard", "体验卡"),
+        ("play_card_info", "畅玩卡"),
+        ("playCardInfo", "畅玩卡"),
+        ("trial_card_info", "体验卡"),
+        ("trialCardInfo", "体验卡"),
     ):
         card = wallet.get(card_key)
-        if isinstance(card, dict):
-            active = bool(card.get("active") or card.get("valid") or card.get("is_active") or card.get("status") == 1)
-            rem_days = _int_or_none(card.get("remaining_days") if card.get("remaining_days") is not None else card.get("days_left"))
-            rem_sec = _int_or_none(card.get("remaining_seconds"))
-            if rem_days is None and rem_sec is not None and rem_sec > 0:
-                rem_days = max(1, (rem_sec + 86399) // 86400)
-                active = True
-            elif rem_days is not None and rem_days > 0:
-                active = True
-            if active:
-                has_pass = True
-                pass_name = str(card.get("name") or label)
-                pass_days_left = rem_days
-                pass_expire_text = f"剩余{rem_days}天" if rem_days is not None else "生效中"
-                break
-        elif isinstance(card, bool) and card:
+        if not isinstance(card, dict):
+            continue
+        saw_live_card_info = True
+        exp_raw = (
+            card.get("expire_time_seconds")
+            if card.get("expire_time_seconds") is not None
+            else card.get("expireTimeSeconds")
+        )
+        exp_ts = _int_or_none(exp_raw)
+        rem_sec = max(exp_ts - now_sec, 0) if (exp_ts is not None and exp_ts > 0) else 0
+        if rem_sec > 0:
             has_pass = True
-            pass_name = label
-            pass_expire_text = "生效中"
+            pass_name = str(card.get("name") or label)
+            days = rem_sec // 86400
+            hours = (rem_sec % 86400) // 3600
+            pass_days_left = days
+            if days > 0 and hours > 0:
+                pass_expire_text = f"剩余{days}天{hours}小时"
+            elif days > 0:
+                pass_expire_text = f"剩余{days}天"
+            elif hours > 0:
+                pass_expire_text = f"剩余{hours}小时"
+            else:
+                pass_expire_text = "剩余不到1小时"
             break
+
+    if has_pass is None:
+        for card_key, label in (
+            ("play_card", "畅玩卡"),
+            ("playCard", "畅玩卡"),
+            ("trial_play_card", "体验卡"),
+            ("trialPlayCard", "体验卡"),
+        ):
+            card = wallet.get(card_key)
+            if isinstance(card, dict):
+                active = bool(card.get("active") or card.get("valid") or card.get("is_active") or card.get("status") == 1)
+                rem_days = _int_or_none(card.get("remaining_days") if card.get("remaining_days") is not None else card.get("days_left"))
+                rem_sec = _int_or_none(card.get("remaining_seconds"))
+                if rem_days is None and rem_sec is not None and rem_sec > 0:
+                    rem_days = max(1, (rem_sec + 86399) // 86400)
+                    active = True
+                elif rem_days is not None and rem_days > 0:
+                    active = True
+                if active:
+                    has_pass = True
+                    pass_name = str(card.get("name") or label)
+                    pass_days_left = rem_days
+                    pass_expire_text = f"剩余{rem_days}天" if rem_days is not None else "生效中"
+                    break
+            elif isinstance(card, bool) and card:
+                has_pass = True
+                pass_name = label
+                pass_expire_text = "生效中"
+                break
 
     if has_pass is None:
         if isinstance(wallet.get("has_pass"), bool):
             has_pass = wallet["has_pass"]
             if has_pass:
                 pass_name = str(wallet.get("pass_name") or "畅玩卡")
-        elif free_min is not None or paid_min is not None:
+        elif saw_live_card_info or free_min is not None or paid_min is not None:
             has_pass = False
 
     remaining_min: int | None = None
@@ -1680,7 +1758,7 @@ class HypergryphCloudHttpClient:
         hg_token: str | None = None,
         u8_token: str | None = None,
         *,
-        static_properties: dict[str, Any] | None = None,
+        static_properties: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Call ``POST /api/v1/user/exchange`` with ephemeral P-256 ``epk_jwk`` & decrypt ``vlink_tenant_data`` JWE."""
         h_tok = str(hg_token or self.hg_token or "").strip()
@@ -1689,16 +1767,26 @@ class HypergryphCloudHttpClient:
             raise CloudLoginRequiredError("缺少 hg_token 或 u8_token，无法执行 /api/v1/user/exchange")
 
         priv_key, pub_jwk = generate_ecdh_p256_keypair()
-        props = dict(static_properties or {})
-        props.setdefault("platform", "web")
-        props.setdefault("device_id", self.device_id or "okef-native-web")
-        if self.device_token:
-            props.setdefault("device_token", self.device_token)
+        props: dict[str, Any] = {
+            "#channel1": "1",
+            "#channel2": "87101098",
+            "#is_cloudgame_client": True,
+        }
+        if isinstance(static_properties, str):
+            static_props_str = static_properties
+        else:
+            if isinstance(static_properties, dict):
+                props.update(static_properties)
+            props.setdefault("platform", "web")
+            props.setdefault("device_id", self.device_id or "okef-native-web")
+            if self.device_token:
+                props.setdefault("device_token", self.device_token)
+            static_props_str = json.dumps(props, separators=(",", ":"), ensure_ascii=False)
 
         req_body = {
             "hg_token": h_tok,
             "u8_token": u_tok,
-            "static_properties": props,
+            "static_properties": static_props_str,
             "epk_jwk": json.dumps(pub_jwk, separators=(",", ":")),
         }
         res = self._cloud_request("POST", "/api/v1/user/exchange", data=req_body)
