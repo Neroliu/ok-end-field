@@ -4935,8 +4935,9 @@ def test_webrtc_color_aware_tap_bt709_fps_cap_fastpath_and_input_priority(monkey
 
 def test_tiny_chroma_grayscale_fallback_hook_and_uninstall():
     """Verify FeatureSet.find_one_feature tiny-icon grayscale fallback recovers 4:2:0
-    chroma-degraded <=24px templates (like 17x13 fL.give_gift), skips large templates
-    and strict thresholds, and cleanly restores FeatureSet on uninstall_hooks().
+    chroma-degraded <=24px templates (like 17x13 fL.give_gift), skips large templates,
+    strict thresholds, and color-mismatched icons, and cleanly restores FeatureSet on
+    uninstall_hooks().
     """
     import cv2
     import numpy as np
@@ -4949,12 +4950,14 @@ def test_tiny_chroma_grayscale_fallback_hook_and_uninstall():
     cv2.line(tpl, (3, 7), (7, 10), (20, 220, 235), 2)
     cv2.line(tpl, (7, 10), (14, 3), (20, 220, 235), 2)
 
-    # Embed in a 120x120 dark frame with realistic 4:2:0 chroma distortion (swap R/B chroma while
-    # preserving luma so BGR TM_CCOEFF_NORMED drops < 0.80 while grayscale stays > 0.85)
+    # Embed in a 120x120 dark frame with realistic 4:2:0 chroma blur + spatial chroma offset:
+    # luma (Y) stays intact while Cr/Cb are blurred/shifted so BGR drops < 0.80, grayscale
+    # stays >= 0.85, and mean Lab (a, b) stays close to the yellow template.
     frame = np.full((120, 120, 3), (45, 45, 45), dtype=np.uint8)
-    patch = tpl.copy()
-    mask = patch[:, :, 1] > 100
-    patch[mask] = (235, 195, 110)  # chroma-shifted checkmark with similar luminance
+    ycrcb = cv2.cvtColor(tpl, cv2.COLOR_BGR2YCrCb)
+    ycrcb[:, :, 1] = np.roll(cv2.GaussianBlur(ycrcb[:, :, 1], (7, 7), 3.0), 5, axis=1)
+    ycrcb[:, :, 2] = np.roll(cv2.GaussianBlur(ycrcb[:, :, 2], (7, 7), 3.0), 5, axis=1)
+    patch = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
     frame[40:53, 50:67] = patch
 
     bgr_score = float(cv2.matchTemplate(frame[30:65, 40:80], tpl, cv2.TM_CCOEFF_NORMED).max())
@@ -4965,8 +4968,11 @@ def test_tiny_chroma_grayscale_fallback_hook_and_uninstall():
             cv2.TM_CCOEFF_NORMED,
         ).max()
     )
+    tpl_ab = cv2.cvtColor(tpl, cv2.COLOR_BGR2LAB)[:, :, 1:].astype(np.float32).mean(axis=(0, 1))
+    patch_ab = cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)[:, :, 1:].astype(np.float32).mean(axis=(0, 1))
     assert bgr_score < 0.80, f"Expected degraded BGR < 0.80, got {bgr_score}"
     assert gray_score >= 0.85, f"Expected preserved gray >= 0.85, got {gray_score}"
+    assert float(np.linalg.norm(tpl_ab - patch_ab)) < 10.0
 
     fs = FeatureSet.__new__(FeatureSet)
     fs.width = 120
@@ -5004,15 +5010,134 @@ def test_tiny_chroma_grayscale_fallback_hook_and_uninstall():
 
         # 4. Large template (32x32 > 24px) -> fallback skipped
         big_tpl = cv2.resize(tpl, (32, 32), interpolation=cv2.INTER_NEAREST)
+        big_ycrcb = cv2.cvtColor(big_tpl, cv2.COLOR_BGR2YCrCb)
+        big_ycrcb[:, :, 1] = np.roll(cv2.GaussianBlur(big_ycrcb[:, :, 1], (9, 9), 4.0), 10, axis=1)
+        big_ycrcb[:, :, 2] = np.roll(cv2.GaussianBlur(big_ycrcb[:, :, 2], (9, 9), 4.0), 10, axis=1)
         big_frame = np.full((120, 120, 3), (45, 45, 45), dtype=np.uint8)
-        big_patch = big_tpl.copy()
-        big_patch[big_patch[:, :, 1] > 100] = (235, 195, 110)
-        big_frame[40:72, 50:82] = big_patch
+        big_frame[40:72, 50:82] = cv2.cvtColor(big_ycrcb, cv2.COLOR_YCrCb2BGR)
         assert fs.find_one_feature(big_frame, "big_icon", template=big_tpl, threshold=0.80) == []
     finally:
         uninstall_hooks()
 
     assert FeatureSet.find_one_feature is orig_fn
+
+
+def test_tiny_chroma_fallback_skips_masked_and_cached_mask_features():
+    """Regression: fL.battle_lv (15x11) uses mask_function=make_hsv_isolator(WHITE, invert=True)
+    which caches a 3-channel BGR mask on Feature.mask. Grayscale fallback MUST skip both direct
+    mask_function calls and subsequent calls with cached feature.mask to avoid OpenCV
+    matchTemplateMask assertion crashes (_mask.channels() == _templ.channels() || _mask.channels() == 1).
+    """
+    import cv2
+    import numpy as np
+    from ok.feature.Box import Box
+    from ok.feature.Feature import Feature
+    from ok.feature.FeatureSet import FeatureSet
+
+    # Build a 15x11 template mimicking fL.battle_lv
+    lv_tpl = np.full((11, 15, 3), (40, 40, 40), dtype=np.uint8)
+    cv2.putText(lv_tpl, "LV", (1, 9), cv2.FONT_HERSHEY_SIMPLEX, 0.32, (245, 245, 245), 1)
+
+    # Blank combat frame where battle_lv is absent (BGR returns [])
+    frame = np.full((120, 120, 3), (30, 35, 42), dtype=np.uint8)
+
+    def _hsv_3ch_mask(img):
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        m = cv2.inRange(hsv, np.array((0, 0, 180), np.uint8), np.array((180, 50, 255), np.uint8))
+        return cv2.cvtColor(cv2.bitwise_not(m), cv2.COLOR_GRAY2BGR)
+
+    feat = Feature(lv_tpl, x=20, y=50)
+    fs = FeatureSet.__new__(FeatureSet)
+    fs.width = 120
+    fs.height = 120
+    fs.default_threshold = 0.80
+    fs.default_horizontal_variance = 0.02
+    fs.default_vertical_variance = 0.02
+    fs.feature_dict = {"battle_lv": feat}
+    fs.ensure_feature = lambda _name: None  # type: ignore[method-assign]
+    fs.check_size = lambda _mat: None  # type: ignore[method-assign]
+    fs._draw_boxes_enabled = lambda: False  # type: ignore[method-assign]
+
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        search_box = Box(0, 30, 120, 60, name="lv_box")
+        # 1. Direct mask_function call -> populates 3-channel feat.mask, must NOT crash on grayscale retry
+        res1 = fs.find_one_feature(
+            frame,
+            "battle_lv",
+            threshold=0.70,
+            box=search_box,
+            mask_function=_hsv_3ch_mask,
+            limit=1,
+        )
+        assert res1 == []
+        assert feat.mask is not None and feat.mask.ndim == 3 and feat.mask.shape[2] == 3
+
+        # 2. Subsequent call with mask_function=None -> cached 3-channel feat.mask still present,
+        #    must STILL skip grayscale fallback and NOT crash!
+        res2 = fs.find_one_feature(
+            frame,
+            "battle_lv",
+            threshold=0.70,
+            box=search_box,
+            mask_function=None,
+            limit=1,
+        )
+        assert res2 == []
+    finally:
+        uninstall_hooks()
+
+
+def test_tiny_chroma_fallback_rejects_color_mismatched_false_positive():
+    """Regression: color-distinguished tiny icons like 16x22 yellow fL.battle_space_ok can score
+    >0.90 in grayscale against a same-silhouette neutral/orange battle-start emblem while failing
+    BGR (<0.80). The Lab (a, b) chroma consistency guard must reject such false positives.
+    """
+    import cv2
+    import numpy as np
+    from ok.feature.FeatureSet import FeatureSet
+
+    # Yellow 16x22 badge (mimicking fL.battle_space_ok: mean_BGR ~ [126, 206, 227])
+    yellow_tpl = np.full((22, 16, 3), (45, 45, 45), dtype=np.uint8)
+    cv2.rectangle(yellow_tpl, (3, 3), (12, 18), (20, 215, 240), -1)
+    cv2.line(yellow_tpl, (4, 5), (11, 16), (25, 25, 25), 2)
+
+    # Same-luminance neutral/blue-gray emblem (identical shape in grayscale, different Lab chroma)
+    frame = np.full((120, 120, 3), (45, 45, 45), dtype=np.uint8)
+    wrong_color = yellow_tpl.copy()
+    fg = yellow_tpl[:, :, 1] > 150
+    wrong_color[fg] = (210, 195, 180)  # neutral/cool white with similar luminance (~196)
+    frame[40:62, 50:66] = wrong_color
+
+    bgr_score = float(cv2.matchTemplate(frame[30:72, 40:76], yellow_tpl, cv2.TM_CCOEFF_NORMED).max())
+    gray_score = float(
+        cv2.matchTemplate(
+            cv2.cvtColor(frame[30:72, 40:76], cv2.COLOR_BGR2GRAY),
+            cv2.cvtColor(yellow_tpl, cv2.COLOR_BGR2GRAY),
+            cv2.TM_CCOEFF_NORMED,
+        ).max()
+    )
+    assert bgr_score < 0.80, f"Expected BGR rejection (<0.80), got {bgr_score}"
+    assert gray_score >= 0.90, f"Expected high grayscale similarity (>=0.90), got {gray_score}"
+
+    fs = FeatureSet.__new__(FeatureSet)
+    fs.width = 120
+    fs.height = 120
+    fs.default_threshold = 0.80
+    fs.default_horizontal_variance = 0.02
+    fs.default_vertical_variance = 0.02
+    fs.feature_dict = {}
+    fs.check_size = lambda _mat: None  # type: ignore[method-assign]
+    fs._draw_boxes_enabled = lambda: False  # type: ignore[method-assign]
+
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        # Must reject color-mismatched false positive despite high grayscale score
+        assert fs.find_one_feature(frame, "battle_space_ok", template=yellow_tpl, threshold=0.80) == []
+    finally:
+        uninstall_hooks()
 
 
 

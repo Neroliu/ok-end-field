@@ -27,6 +27,7 @@ _ACTIVE_CAPTURE_GETTER: Callable[[], HeadlessBrowserCaptureMethod | None] | None
 TINY_CHROMA_FALLBACK_MAX_DIM = 24
 TINY_CHROMA_FALLBACK_MIN_GRAY_THRESHOLD = 0.81
 TINY_CHROMA_FALLBACK_MAX_ORIG_THRESHOLD = 0.85
+TINY_CHROMA_FALLBACK_MAX_LAB_AB_DIFF = 18.0
 
 
 def _mark_hook(replacement: Any, original: Any) -> Any:
@@ -817,9 +818,11 @@ def install_hooks(
                 or canny_lower != 0
                 or canny_higher != 0
                 or frame_processor is not None
+                or mask_function is not None
                 or match_method != cv2.TM_CCOEFF_NORMED
                 or mat is None
                 or getattr(mat, "ndim", 0) != 3
+                or mat.shape[2] < 3
             ):
                 return boxes
 
@@ -830,10 +833,13 @@ def install_hooks(
             tpl = template
             if tpl is None:
                 feat = getattr(self_fs, "feature_dict", {}).get(category_name)
+                if feat is not None and getattr(feat, "mask", None) is not None:
+                    return boxes
                 tpl = getattr(feat, "mat", None) if feat is not None else None
             if (
                 tpl is None
                 or getattr(tpl, "ndim", 0) != 3
+                or tpl.shape[2] < 3
                 or max(int(tpl.shape[0]), int(tpl.shape[1])) > TINY_CHROMA_FALLBACK_MAX_DIM
             ):
                 return boxes
@@ -843,7 +849,7 @@ def install_hooks(
                 return boxes
 
             gray_threshold = max(eff_threshold, TINY_CHROMA_FALLBACK_MIN_GRAY_THRESHOLD)
-            return orig_find_one_feature(
+            gray_boxes = orig_find_one_feature(
                 self_fs,
                 mat,
                 category_name,
@@ -868,6 +874,37 @@ def install_hooks(
                 limit=limit,
                 target_height=target_height,
             )
+            if not gray_boxes:
+                return gray_boxes
+
+            import numpy as np
+
+            tpl_bgr = tpl[:, :, :3]
+            tpl_ab = (
+                cv2.cvtColor(tpl_bgr, cv2.COLOR_BGR2LAB)[:, :, 1:]
+                .astype(np.float32)
+                .mean(axis=(0, 1))
+            )
+            mat_h, mat_w = mat.shape[:2]
+            filtered = []
+            for candidate in gray_boxes:
+                cx = int(getattr(candidate, "x", -1))
+                cy = int(getattr(candidate, "y", -1))
+                cw = int(getattr(candidate, "width", 0))
+                ch = int(getattr(candidate, "height", 0))
+                if cx < 0 or cy < 0 or cw <= 0 or ch <= 0 or cx + cw > mat_w or cy + ch > mat_h:
+                    continue
+                patch = mat[cy : cy + ch, cx : cx + cw, :3]
+                if patch.size == 0:
+                    continue
+                patch_ab = (
+                    cv2.cvtColor(patch, cv2.COLOR_BGR2LAB)[:, :, 1:]
+                    .astype(np.float32)
+                    .mean(axis=(0, 1))
+                )
+                if float(np.linalg.norm(tpl_ab - patch_ab)) <= TINY_CHROMA_FALLBACK_MAX_LAB_AB_DIFF:
+                    filtered.append(candidate)
+            return filtered
 
         _patch(FeatureSet, "find_one_feature", _chroma_resilient_find_one_feature)
         installed["tiny_chroma_gray_fallback"] = True
