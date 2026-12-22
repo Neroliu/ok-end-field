@@ -409,7 +409,7 @@ class _MockHypergryphSession:
 
     def post(self, url: str, *, json: Any = None, cookies: Any = None, headers: Any = None, timeout: float = 10.0) -> _FakeHttpResponse:
         parsed = urlsplit(url)
-        self.calls.append({"method": "POST", "url": url, "path": parsed.path, "cookies": cookies, "headers": headers, "body": json})
+        self.calls.append({"method": "POST", "url": url, "path": parsed.path, "cookies": cookies, "headers": dict(headers or {}), "body": json})
         if parsed.path == "/account/info/hg/check":
             assert cookies and cookies.get("ACCOUNT") == "cookie-account-val"
             return _FakeHttpResponse({"status": 0, "data": {"content": "hg_token_abc", "uid": "10086"}})
@@ -418,11 +418,15 @@ class _MockHypergryphSession:
             return _FakeHttpResponse(
                 {"status": 0, "data": {"code": f"oauth_code_{self.grant_counter}", "uid": "10086"}}
             )
-        if parsed.path == "/u8/user/v1/token_by_oauth2_code":
+        if parsed.path == "/u8/user/auth/v2/token_by_channel_token":
             return _FakeHttpResponse({"status": 0, "data": {"token": "u8_token_xyz", "uid": "u8_10086"}})
         return _FakeHttpResponse({"status": 404}, status_code=404)
 
-    def get(self, url: str, *, timeout: float = 5.0) -> _FakeHttpResponse:
+    def get(self, url: str, *, params: Any = None, cookies: Any = None, headers: Any = None, timeout: float = 5.0) -> _FakeHttpResponse:
+        parsed = urlsplit(url)
+        self.calls.append({"method": "GET", "url": url, "path": parsed.path, "params": params, "cookies": cookies, "headers": dict(headers or {})})
+        if parsed.path == "/user/info/v1/basic":
+            return _FakeHttpResponse({"status": 0, "data": {"hgId": "hg_10086", "phone": "138****0000"}})
         return _FakeHttpResponse([], status_code=200)
 
     def close(self) -> None:
@@ -613,6 +617,258 @@ def test_hypergryph_http_client_missing_snapshot_raises_login_required(tmp_path:
     client = HypergryphCloudHttpClient(account_tag="missing_acc", sessions_dir=tmp_path)
     with pytest.raises(CloudLoginRequiredError):
         client.authenticate()
+
+
+def test_hypergryph_http_client_device_token_hgid_key_headers_basic_and_u8_v2(tmp_path: Path):
+    """Verify full hg-account-web-sdk@3.6.4 protocol alignment:
+    - GET /user/info/v1/basic retrieves hgId with all 5 X-Device* headers + cookies
+    - hg_sdk_device_token:{hgId}:{appCode} exact match beats other accounts' keys
+    - POST /user/oauth2/v2/grant carries deviceToken (when type=0), cookies, and all 5 X-Device* headers
+    - POST /u8/user/auth/v2/token_by_channel_token uses exact channelMasterId/channelToken/platform payload
+    - status=109 raises clear diagnostic mentioning deviceToken presence/absence
+    """
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    snap = {
+        "cookies": [
+            {"name": "ACCOUNT", "value": "cookie-account-val", "domain": ".hypergryph.com", "path": "/"},
+        ],
+        "origins": [
+            {
+                "origin": "https://endfield.hypergryph.com",
+                "localStorage": [
+                    {"name": "hg_sdk_device_id", "value": "abcdef01234546789abcdef012345678"},
+                    {"name": "hg_sdk_device_token:other_hg:dd7b852d5f1dd9da", "value": "wrong-account-dev-tok"},
+                    {"name": "hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da", "value": "exact-hg10086-dev-tok"},
+                ],
+            }
+        ],
+    }
+    (sessions_dir / "acc_sdk.json").write_text(json.dumps(snap), encoding="utf-8")
+
+    fake_sess = _MockHypergryphSession()
+    client = HypergryphCloudHttpClient(account_tag="acc_sdk", sessions_dir=sessions_dir, session=fake_sess)
+    res = client.authenticate()
+    assert res["login_session_id"] == "hg_cloud_sess_token_999"
+    assert client.hg_id == "hg_10086"
+    assert client.device_id == "abcdef01234546789abcdef012345678"
+    assert client.device_token == "exact-hg10086-dev-tok"
+
+    # 1) Verify GET /user/info/v1/basic headers & params
+    basic_calls = [c for c in fake_sess.calls if c["path"] == "/user/info/v1/basic"]
+    assert len(basic_calls) == 1
+    assert basic_calls[0]["params"] == {"token": "hg_token_abc"}
+    assert basic_calls[0]["cookies"] == {"ACCOUNT": "cookie-account-val"}
+    for h_key, h_val in (
+        ("X-DeviceId", "abcdef01234546789abcdef012345678"),
+        ("X-DeviceModel", "Chrome"),
+        ("X-DeviceType", "7"),
+        ("X-OSVer", "Linux"),
+        ("X-Captcha-Version", "4.0"),
+    ):
+        assert basic_calls[0]["headers"][h_key] == h_val
+
+    # 2) Verify POST /user/oauth2/v2/grant body, headers, and cookies
+    grant_calls = [c for c in fake_sess.calls if c["path"] == "/user/oauth2/v2/grant"]
+    assert len(grant_calls) == 1
+    assert grant_calls[0]["body"] == {
+        "token": "hg_token_abc",
+        "appCode": "dd7b852d5f1dd9da",
+        "type": 0,
+        "deviceToken": "exact-hg10086-dev-tok",
+    }
+    assert grant_calls[0]["cookies"] == {"ACCOUNT": "cookie-account-val"}
+    assert grant_calls[0]["headers"]["X-DeviceId"] == "abcdef01234546789abcdef012345678"
+    assert grant_calls[0]["headers"]["X-DeviceModel"] == "Chrome"
+    assert grant_calls[0]["headers"]["X-DeviceType"] == "7"
+    assert grant_calls[0]["headers"]["X-OSVer"] == "Linux"
+    assert grant_calls[0]["headers"]["X-Captcha-Version"] == "4.0"
+
+    # 3) Verify POST /u8/user/auth/v2/token_by_channel_token exact payload & header
+    u8_calls = [c for c in fake_sess.calls if c["path"] == "/u8/user/auth/v2/token_by_channel_token"]
+    assert len(u8_calls) == 1
+    assert u8_calls[0]["body"] == {
+        "appCode": "4df8f5a7c2ad711b497a",
+        "channelMasterId": 1,
+        "channelToken": {"type": 1, "code": "oauth_code_1"},
+        "type": 0,
+        "platform": 7,
+    }
+    assert u8_calls[0]["headers"]["X-Captcha-Version"] == "4.0"
+
+    # 4) Verify status=109 error diagnostics both with and without deviceToken
+    class _Status109Sess(_MockHypergryphSession):
+        def post(self, url: str, **kw: Any) -> _FakeHttpResponse:
+            if urlsplit(url).path == "/user/oauth2/v2/grant":
+                return _FakeHttpResponse({"status": 109, "msg": "需要进行设备验证"})
+            return super().post(url, **kw)
+
+    c_with_tok = HypergryphCloudHttpClient(account_tag="acc_sdk", sessions_dir=sessions_dir, session=_Status109Sess())
+    with pytest.raises(CloudLoginRequiredError, match="已携带 deviceToken"):
+        c_with_tok.authenticate()
+
+    snap_no_tok = {"cookies": [{"name": "ACCOUNT", "value": "cookie-account-val", "domain": ".hypergryph.com"}], "origins": []}
+    (sessions_dir / "acc_notok.json").write_text(json.dumps(snap_no_tok), encoding="utf-8")
+    c_no_tok = HypergryphCloudHttpClient(account_tag="acc_notok", sessions_dir=sessions_dir, session=_Status109Sess())
+    with pytest.raises(CloudLoginRequiredError, match="缺少 hg_sdk_device_token"):
+        c_no_tok.authenticate()
+
+
+def _encode_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _snappy_compress_literal_only(raw: bytes) -> bytes:
+    """Valid Snappy stream using literal tags (for testing LevelDB .ldb Snappy block decode)."""
+    out = bytearray(_encode_varint(len(raw)))
+    pos = 0
+    while pos < len(raw):
+        chunk = raw[pos : pos + 60]
+        out.append((len(chunk) - 1) << 2)
+        out.extend(chunk)
+        pos += len(chunk)
+    return bytes(out)
+
+
+def _build_minimal_leveldb_sstable(data_block_raw: bytes, *, snappy: bool = True) -> bytes:
+    """Build a valid minimal LevelDB .ldb SSTable containing one data block (Snappy or raw)."""
+    payload = _snappy_compress_literal_only(data_block_raw) if snappy else data_block_raw
+    comp_type = b"\x01" if snappy else b"\x00"
+    crc_placeholder = b"\x00\x00\x00\x00"
+    buf = bytearray()
+    data_off = 0
+    buf.extend(payload)
+    buf.extend(comp_type)
+    buf.extend(crc_placeholder)
+    data_sz = len(payload)
+
+    # Empty metaindex block (uncompressed)
+    meta_off = len(buf)
+    meta_raw = struct.pack("<I", 0)
+    buf.extend(meta_raw + b"\x00" + crc_placeholder)
+    meta_sz = len(meta_raw)
+
+    # Index block with 1 entry pointing to data block
+    val_handle = _encode_varint(data_off) + _encode_varint(data_sz)
+    idx_entry = _encode_varint(0) + _encode_varint(1) + _encode_varint(len(val_handle)) + b"z" + val_handle
+    idx_raw = idx_entry + struct.pack("<II", 0, 1)  # 1 restart at offset 0
+    idx_off = len(buf)
+    buf.extend(idx_raw + b"\x00" + crc_placeholder)
+    idx_sz = len(idx_raw)
+
+    footer_handles = (
+        _encode_varint(meta_off) + _encode_varint(meta_sz) + _encode_varint(idx_off) + _encode_varint(idx_sz)
+    )
+    footer = footer_handles.ljust(40, b"\x00") + b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+    buf.extend(footer)
+    return bytes(buf)
+
+
+def test_hypergryph_http_client_chromium_leveldb_fallback_ascii_utf16_and_snappy_ldb(tmp_path: Path):
+    """Verify zero-relogin backfill from Chromium Default/Local Storage/leveldb/*.{log,ldb}."""
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    # Snapshot has ACCOUNT cookie only (missing hg_sdk_device_id and hg_sdk_device_token)
+    snap = {
+        "cookies": [{"name": "ACCOUNT", "value": "cookie-account-val", "domain": ".hypergryph.com"}],
+        "origins": [],
+    }
+    (sessions_dir / "acc_ldb.json").write_text(json.dumps(snap), encoding="utf-8")
+
+    # Case 1: UTF-16LE device_id + ASCII device_token in WAL .log
+    prof1 = tmp_path / "profile1"
+    ldb_dir1 = prof1 / "Default" / "Local Storage" / "leveldb"
+    ldb_dir1.mkdir(parents=True, exist_ok=True)
+    wal_bytes = (
+        b"_https://endfield.hypergryph.com\x00\x01hg_sdk_device_id\x01\x00"
+        + "1122334455664777888899990000aaaa".encode("utf-16le")
+        + b"\x00\x00_https://endfield.hypergryph.com\x00\x01hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da\x01"
+        + b"DevTokenFromWalLog_XYZ1234567890"
+    )
+    (ldb_dir1 / "000003.log").write_bytes(wal_bytes)
+
+    fake_sess = _MockHypergryphSession()
+    client1 = HypergryphCloudHttpClient(
+        account_tag="acc_ldb",
+        sessions_dir=sessions_dir,
+        profile_dir=prof1,
+        session=fake_sess,
+    )
+    client1.authenticate()
+    assert client1.device_id == "1122334455664777888899990000aaaa"
+    assert client1.device_token == "DevTokenFromWalLog_XYZ1234567890"
+    grant_call = [c for c in fake_sess.calls if c["path"] == "/user/oauth2/v2/grant"][-1]
+    assert grant_call["body"]["deviceToken"] == "DevTokenFromWalLog_XYZ1234567890"
+    assert grant_call["headers"]["X-DeviceId"] == "1122334455664777888899990000aaaa"
+
+    # Case 2: Snappy-compressed .ldb SSTable block
+    prof2 = tmp_path / "profile2"
+    ldb_dir2 = prof2 / "Default" / "Local Storage" / "leveldb"
+    ldb_dir2.mkdir(parents=True, exist_ok=True)
+    raw_block = (
+        b"_https://endfield.hypergryph.com\x00\x01hg_sdk_device_id\x01aabbccddeeff40118222333344445555"
+        b"_https://endfield.hypergryph.com\x00\x01hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da\x01SnappyLdbDeviceToken_99887766"
+    )
+    (ldb_dir2 / "000005.ldb").write_bytes(_build_minimal_leveldb_sstable(raw_block, snappy=True))
+
+    fake_sess2 = _MockHypergryphSession()
+    client2 = HypergryphCloudHttpClient(
+        account_tag="acc_ldb",
+        sessions_dir=sessions_dir,
+        profile_dir=prof2,
+        session=fake_sess2,
+    )
+    client2.authenticate()
+    assert client2.device_id == "aabbccddeeff40118222333344445555"
+    assert client2.device_token == "SnappyLdbDeviceToken_99887766"
+
+
+def test_export_storage_state_merges_live_page_local_storage():
+    """Verify HeadlessBrowserCaptureMethod.export_storage_state() persists live page localStorage."""
+    from plugins.headless_cloud.headless_browser import HeadlessBrowserCaptureMethod
+
+    class _FakeBrowser:
+        async def storage_state(self) -> dict[str, Any]:
+            return {
+                "cookies": [{"name": "ACCOUNT", "value": "acct", "domain": ".hypergryph.com"}],
+                "origins": [],
+            }
+
+    class _FakePage:
+        def is_closed(self) -> bool:
+            return False
+
+        async def evaluate(self, _script: str) -> dict[str, Any]:
+            return {
+                "origin": "https://endfield.hypergryph.com",
+                "items": {
+                    "hg_sdk_device_id": "live-dev-id-1234",
+                    "hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da": "live-dev-token-5678",
+                },
+            }
+
+    cap = HeadlessBrowserCaptureMethod.__new__(HeadlessBrowserCaptureMethod)
+    cap.browser = _FakeBrowser()
+    cap.page = _FakePage()
+    cap._run_quietly = lambda coro, timeout=10.0: asyncio.run(coro)  # type: ignore[method-assign]
+
+    state = cap.export_storage_state()
+    assert state is not None
+    assert state["local_storage"]["hg_sdk_device_id"] == "live-dev-id-1234"
+    assert state["local_storage"]["hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da"] == "live-dev-token-5678"
+    assert len(state["origins"]) == 1
+    assert state["origins"][0]["origin"] == "https://endfield.hypergryph.com"
+    origin_ls = {item["name"]: item["value"] for item in state["origins"][0]["localStorage"]}
+    assert origin_ls["hg_sdk_device_token:hg_10086:dd7b852d5f1dd9da"] == "live-dev-token-5678"
 
 
 # ── 4. Sidecar integration: CGMF/BGR24/JPEG/PNG capture, Input ops, GameData RPC, Watchdog ──

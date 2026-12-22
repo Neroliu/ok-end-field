@@ -7,6 +7,7 @@ and can be cleanly restored with ``uninstall_hooks()``.
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import time
 from pathlib import Path
@@ -935,6 +936,203 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping FeatureSet tiny chroma grayscale fallback hook: %s", e)
         installed["tiny_chroma_gray_fallback"] = False
+
+    # 9. P1: Map filter "清空选中" OCR fallback when to_max_produce_num misses inside
+    #    MapMixin.clear_icon_in_map / FarmRelatedTask._click_farm_related.
+    #    The game's "清空选中" pill uses an inverted white-circle-on-gray icon (NCC ~0.105
+    #    against to_max_produce_num, which is dark-circle-on-white), whereas OCR reads
+    #    "清空选中" at 1.00 confidence.
+    try:
+        from src.core.base_mixin.runtime_mixin import RuntimeMixin
+
+        orig_wait_click_feature = _get_original(RuntimeMixin, "wait_click_feature")
+        _CLEAR_SELECTED_RE = re.compile("清空选中")
+
+        def _is_map_filter_clear_call(self_task: Any, feature: Any, box: Any) -> bool:
+            feat_name = getattr(feature, "value", feature)
+            if str(feat_name or "") != "to_max_produce_num" or box is None:
+                return False
+            w = float(getattr(self_task, "width", 0) or 0)
+            h = float(getattr(self_task, "height", 0) or 0)
+            if w <= 0 or h <= 0:
+                return False
+            try:
+                bx1 = float(getattr(box, "x", -1)) / w
+                by1 = float(getattr(box, "y", -1)) / h
+                bx2 = (float(getattr(box, "x", -1)) + float(getattr(box, "width", 0))) / w
+                by2 = (float(getattr(box, "y", -1)) + float(getattr(box, "height", 0))) / h
+            except Exception:
+                return False
+            return (0.10 <= bx1 <= 0.15) and (0.88 <= by1 <= 0.95) and (bx2 <= 0.18) and (by2 <= 0.98)
+
+        def _map_filter_clear_wait_click_feature(self_task: Any, feature: Any, *args: Any, **kwargs: Any) -> Any:
+            cap = _get_active_capture()
+            box = kwargs.get("box")
+            if cap is not None and cap.connected() and _is_map_filter_clear_call(self_task, feature, box):
+                orig_timeout = float(kwargs.get("time_out", 0) or 0)
+                orig_raise = bool(kwargs.get("raise_if_not_found", True))
+                fast_kwargs = dict(kwargs)
+                if orig_timeout > 1.5:
+                    fast_kwargs["time_out"] = 1.5
+                fast_kwargs["raise_if_not_found"] = False
+                res = orig_wait_click_feature(self_task, feature, *args, **fast_kwargs)
+                if res:
+                    return res
+                ocr_box = self_task.box_of_screen(0.02, 0.88, 0.20, 0.96)
+                ocr_timeout = max(3.0, min(orig_timeout if orig_timeout > 0 else 6.0, 6.0))
+                ocr_res = self_task.wait_click_ocr(
+                    match=_CLEAR_SELECTED_RE,
+                    box=ocr_box,
+                    time_out=ocr_timeout,
+                )
+                if ocr_res:
+                    logger.info("Map filter clear fallback: clicked '清空选中' via OCR.")
+                    return ocr_res
+                if orig_raise:
+                    from ok.task.exceptions import WaitFailedException
+
+                    raise WaitFailedException(f"wait_click_feature timeout: {feature}")
+                return False
+            return orig_wait_click_feature(self_task, feature, *args, **kwargs)
+
+        _patch(RuntimeMixin, "wait_click_feature", _map_filter_clear_wait_click_feature)
+        installed["map_filter_clear_ocr_fallback"] = True
+    except Exception as e:
+        logger.debug("Skipping RuntimeMixin.wait_click_feature map-filter fallback hook: %s", e)
+        installed["map_filter_clear_ocr_fallback"] = False
+
+    # 10. P2: BattleTask "领取奖励" "f" key fallback if click_with_alt fails to open claim page
+    #     under headless cloud pointer-lock/WebRTC input.
+    try:
+        from src.core.base_mixin.runtime_mixin import RuntimeMixin
+        from src.data.FeatureList import FeatureList as _fL
+
+        orig_click_with_alt = _get_original(RuntimeMixin, "click_with_alt")
+
+        def _reward_f_fallback_click_with_alt(
+            self_task: Any,
+            x: Any = -1,
+            y: Any = -1,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            res = orig_click_with_alt(self_task, x, y, *args, **kwargs)
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            box_name = str(getattr(x, "name", "") or "")
+            battle_ctx = getattr(self_task, "battle_ctx", None)
+            is_reward_prompt = ("领取奖励" in box_name) or (
+                battle_ctx is not None and not getattr(battle_ctx, "is_extra_mode", False) and "领取" in box_name
+            )
+            if is_reward_prompt and battle_ctx is not None and not getattr(battle_ctx, "is_extra_mode", False):
+                try:
+                    self_task.sleep(0.8)
+                    if not self_task.find_one(feature=_fL.get_claim_page):
+                        logger.info(
+                            "click_with_alt on '%s' did not open claim page; sending 'f' key fallback.",
+                            box_name,
+                        )
+                        self_task.press_key("f")
+                        self_task.sleep(0.5)
+                except Exception as fb_err:
+                    logger.debug("Reward 'f' key fallback check failed: %s", fb_err)
+            return res
+
+        _patch(RuntimeMixin, "click_with_alt", _reward_f_fallback_click_with_alt)
+        installed["battle_reward_f_fallback"] = True
+    except Exception as e:
+        logger.debug("Skipping RuntimeMixin.click_with_alt reward fallback hook: %s", e)
+        installed["battle_reward_f_fallback"] = False
+
+    # 11. P2: BattleMixin.start_touch_challenge verify/retry "f" up to 3x if "触碰" prompt
+    #     remains visible & not yet in combat (prevents 420s auto_battle timeout hang).
+    try:
+        from src.tasks.mixin.battle_mixin import BattleMixin
+
+        orig_start_touch_challenge = _get_original(BattleMixin, "start_touch_challenge")
+        _TOUCH_PROMPT_FALLBACK_RE = re.compile("触碰")
+
+        def _verified_start_touch_challenge(self_task: Any, *args: Any, **kwargs: Any) -> Any:
+            res = orig_start_touch_challenge(self_task, *args, **kwargs)
+            cap = _get_active_capture()
+            if not res or cap is None or not cap.connected():
+                return res
+            try:
+                matcher = getattr(
+                    getattr(getattr(self_task, "lang", None), "daily_battle_mixin", None),
+                    "k_4cc61900",
+                    _TOUCH_PROMPT_FALLBACK_RE,
+                )
+                bottom_right = getattr(getattr(self_task, "box", None), "bottom_right", None)
+                for attempt in range(3):
+                    self_task.sleep(0.6)
+                    if self_task.in_combat():
+                        break
+                    still_prompt = self_task.wait_ocr(
+                        match=matcher,
+                        time_out=1.0,
+                        box=bottom_right,
+                    )
+                    if not still_prompt or self_task.in_combat():
+                        break
+                    logger.info(
+                        "start_touch_challenge: '触碰' prompt still visible after 'f' (retry %d/3).",
+                        attempt + 1,
+                    )
+                    self_task.press_key("f")
+            except Exception as touch_err:
+                logger.debug("start_touch_challenge verify/retry failed: %s", touch_err)
+            return res
+
+        _patch(BattleMixin, "start_touch_challenge", _verified_start_touch_challenge)
+        installed["touch_challenge_f_retry"] = True
+    except Exception as e:
+        logger.debug("Skipping BattleMixin.start_touch_challenge verify/retry hook: %s", e)
+        installed["touch_challenge_f_retry"] = False
+
+    # 12. P2: LiaisonMixin strafe_search headless timeout bump (5s -> 14s) to compensate for
+    #     cloud WebRTC OCR + input round-trip latency when walking toward liaison operator.
+    try:
+        from src.tasks.mixin.liaison_mixin import LiaisonMixin
+        from src.tasks.mixin.search_mixin import SearchMixin
+
+        orig_strafe_search = _get_original(SearchMixin, "strafe_search")
+
+        def _liaison_tolerant_strafe_search(
+            self_task: Any,
+            check_func: Any,
+            passes: Any = 3,
+            duration: float = 0.2,
+            keys: Any = ("w", "a", "s", "d"),
+            time_out: float = -1,
+            reset_position: bool = False,
+        ) -> Any:
+            cap = _get_active_capture()
+            if (
+                cap is not None
+                and cap.connected()
+                and isinstance(self_task, LiaisonMixin)
+                and tuple(keys) == ("w",)
+                and passes is None
+                and 0 < float(time_out) <= 6.0
+            ):
+                time_out = 14.0
+            return orig_strafe_search(
+                self_task,
+                check_func,
+                passes=passes,
+                duration=duration,
+                keys=keys,
+                time_out=time_out,
+                reset_position=reset_position,
+            )
+
+        _patch(SearchMixin, "strafe_search", _liaison_tolerant_strafe_search)
+        installed["liaison_strafe_timeout_bump"] = True
+    except Exception as e:
+        logger.debug("Skipping SearchMixin.strafe_search liaison timeout hook: %s", e)
+        installed["liaison_strafe_timeout_bump"] = False
 
     _ACTIVE = True
     return installed

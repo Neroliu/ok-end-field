@@ -5140,6 +5140,210 @@ def test_tiny_chroma_fallback_rejects_color_mismatched_false_positive():
         uninstall_hooks()
 
 
+def test_p1_map_filter_clear_ocr_fallback_hook_and_uninstall():
+    """Verify P1 hook falls back to OCR '清空选中' when to_max_produce_num misses in map filter box."""
+    from ok.feature.Box import Box
+    from src.core.base_mixin.runtime_mixin import RuntimeMixin
+    from src.data.FeatureList import FeatureList as fL
+
+    orig_fn = RuntimeMixin.wait_click_feature
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    assert installed.get("map_filter_clear_ocr_fallback") is True
+
+    try:
+        ocr_calls: list[dict[str, Any]] = []
+
+        class _FakeTask(RuntimeMixin):
+            def __init__(self):
+                self.width = 1920
+                self.height = 1080
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def wait_until(self, cond, *args, **kwargs):
+                return None
+
+            def wait_click_ocr(self, **kwargs):
+                ocr_calls.append(kwargs)
+                return Box(80, 980, 120, 32, name="清空选中")
+
+        task = _FakeTask()
+        # 1) Map filter clear box -> triggers OCR '清空选中' fallback
+        res = task.wait_click_feature(
+            feature=fL.to_max_produce_num,
+            box=task.box_of_screen(0.117, 0.902, 0.141, 0.941),
+            time_out=10,
+            raise_if_not_found=False,
+        )
+        assert res is not None and res.name == "清空选中"
+        assert len(ocr_calls) == 1
+        assert ocr_calls[0]["match"].pattern == "清空选中"
+
+        # 2) Non-map-filter box (e.g. challenge button bottom-right) -> does NOT trigger OCR fallback
+        res_other = task.wait_click_feature(
+            feature=fL.to_max_produce_num,
+            box=task.box_of_screen(0.934, 0.881, 0.977, 0.965),
+            time_out=0.05,
+            raise_if_not_found=False,
+        )
+        assert not res_other
+        assert len(ocr_calls) == 1
+    finally:
+        uninstall_hooks()
+
+    assert RuntimeMixin.wait_click_feature is orig_fn
+
+
+def test_p2_battle_reward_f_fallback_hook_and_uninstall():
+    """Verify P2 hook sends 'f' key fallback if click_with_alt on '领取奖励' doesn't open claim page."""
+    from ok.feature.Box import Box
+    from src.core.base_mixin.runtime_mixin import RuntimeMixin
+
+    orig_fn = RuntimeMixin.click_with_alt
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    assert installed.get("battle_reward_f_fallback") is True
+
+    try:
+        class _FakeBattleTask(RuntimeMixin):
+            def __init__(self, *, claim_opened: bool = False, extra_mode: bool = False):
+                self.claim_opened = claim_opened
+                self.battle_ctx = type("Ctx", (), {"is_extra_mode": extra_mode})()
+                self.keys_pressed: list[str] = []
+
+            def send_key_down(self, key):
+                pass
+
+            def send_key_up(self, key):
+                pass
+
+            def sleep(self, sec):
+                pass
+
+            def click(self, *args, **kwargs):
+                pass
+
+            def find_one(self, feature=None, **kwargs):
+                return Box(1, 1, 10, 10) if self.claim_opened else None
+
+            def press_key(self, key):
+                self.keys_pressed.append(key)
+
+        # Claim page did NOT open -> sends 'f'
+        t_miss = _FakeBattleTask(claim_opened=False, extra_mode=False)
+        t_miss.click_with_alt(Box(1300, 700, 120, 40, name="领取奖励"))
+        assert t_miss.keys_pressed == ["f"]
+
+        # Claim page already opened -> skips 'f'
+        t_ok = _FakeBattleTask(claim_opened=True, extra_mode=False)
+        t_ok.click_with_alt(Box(1300, 700, 120, 40, name="领取奖励"))
+        assert t_ok.keys_pressed == []
+
+        # Extra mode (abandon reward) -> skips 'f'
+        t_extra = _FakeBattleTask(claim_opened=False, extra_mode=True)
+        t_extra.click_with_alt(Box(1300, 700, 120, 40, name="放弃奖励"))
+        assert t_extra.keys_pressed == []
+    finally:
+        uninstall_hooks()
+
+    assert RuntimeMixin.click_with_alt is orig_fn
+
+
+def test_p2_start_touch_challenge_f_retry_hook_and_uninstall():
+    """Verify P2 hook verifies & retries 'f' up to 3x when '触碰' remains visible after start_touch_challenge."""
+    from ok.feature.Box import Box
+    from src.tasks.mixin.battle_mixin import BattleMixin
+
+    orig_fn = BattleMixin.start_touch_challenge
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    assert installed.get("touch_challenge_f_retry") is True
+
+    try:
+        class _FakeTouchTask(BattleMixin):
+            def __init__(self, combat_after_f_count: int):
+                self.combat_after_f_count = combat_after_f_count
+                self.pressed: list[str] = []
+                self.box = type("B", (), {"bottom_right": Box(960, 540, 960, 540)})()
+                self.lang = type(
+                    "L",
+                    (),
+                    {"daily_battle_mixin": type("D", (), {"k_4cc61900": "触碰"})()},
+                )()
+
+            def strafe_search(self, check_func, **kwargs):
+                return [Box(1100, 700, 50, 30, name="触碰")]
+
+            def in_combat(self):
+                return len(self.pressed) >= self.combat_after_f_count
+
+            def wait_ocr(self, **kwargs):
+                if self.in_combat():
+                    return []
+                return [Box(1100, 700, 50, 30, name="触碰")]
+
+            def press_key(self, key):
+                self.pressed.append(key)
+
+            def sleep(self, sec):
+                pass
+
+            def log_info(self, msg):
+                pass
+
+        # Combat starts after 3rd 'f' (1 original + 2 hook retries) -> stops early
+        t1 = _FakeTouchTask(combat_after_f_count=3)
+        assert t1.start_touch_challenge() is True
+        assert t1.pressed == ["f", "f", "f"]
+
+        # Never enters combat -> capped at 1 original + 3 retries = 4 total
+        t2 = _FakeTouchTask(combat_after_f_count=99)
+        assert t2.start_touch_challenge() is True
+        assert t2.pressed == ["f", "f", "f", "f"]
+    finally:
+        uninstall_hooks()
+
+    assert BattleMixin.start_touch_challenge is orig_fn
+
+
+def test_p2_liaison_strafe_search_timeout_bump_hook_and_uninstall():
+    """Verify P2 hook bumps LiaisonMixin walk-to-operator strafe_search timeout from 5s -> 14s."""
+    from src.tasks.mixin.liaison_mixin import LiaisonMixin
+    from src.tasks.mixin.search_mixin import SearchMixin
+
+    orig_fn = SearchMixin.strafe_search
+    observed_timeouts: list[float] = []
+
+    def _spy_orig(self_task, check_func, passes=3, duration=0.2, keys=("w", "a", "s", "d"), time_out=-1, reset_position=False):
+        observed_timeouts.append(float(time_out))
+        return None
+
+    SearchMixin.strafe_search = _spy_orig  # type: ignore[method-assign]
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    try:
+        installed = install_hooks(capture_getter=lambda: fake_cap)
+        assert installed.get("liaison_strafe_timeout_bump") is True
+
+        class _FakeLiaison(LiaisonMixin, SearchMixin):
+            def __init__(self):
+                pass
+
+        class _FakeOther(SearchMixin):
+            def __init__(self):
+                pass
+
+        _FakeLiaison().strafe_search(lambda: None, duration=0.5, keys=("w",), passes=None, time_out=5)
+        _FakeOther().strafe_search(lambda: None, duration=0.5, keys=("w",), passes=None, time_out=5)
+        assert observed_timeouts == [14.0, 5.0]
+    finally:
+        uninstall_hooks()
+        assert SearchMixin.strafe_search is _spy_orig
+        SearchMixin.strafe_search = orig_fn  # type: ignore[method-assign]
+
+
+
 
 
 

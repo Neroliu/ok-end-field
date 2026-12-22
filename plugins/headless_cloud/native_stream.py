@@ -26,6 +26,7 @@ import io
 import json
 import logging
 import os
+import re
 import struct
 import threading
 import time
@@ -72,6 +73,19 @@ DEFAULT_HG_APP_CODE = "dd7b852d5f1dd9da"
 DEFAULT_U8_APP_CODE = "4df8f5a7c2ad711b497a"
 DEFAULT_CLIENT_APP_VERSION = "1.7.0"
 DEFAULT_GAME_VERSION = "1.0.0"
+
+# Hypergryph Account Web SDK (hg-account-web-sdk@3.6.4) device & U8 auth constants
+DEFAULT_AS_DEVICE_MODEL = "Chrome"
+DEFAULT_AS_DEVICE_TYPE = "7"
+DEFAULT_AS_OS_VER = "Linux"
+DEFAULT_AS_CAPTCHA_VERSION = "4.0"
+DEFAULT_U8_CHANNEL_MASTER_ID = 1
+DEFAULT_U8_PLATFORM = 7
+AS_ERR_INVALID_TOKEN = 3
+AS_ERR_NEED_DEVICE_VERIFY = 109
+_HG_DEVICE_ID_KEY = "hg_sdk_device_id"
+_HG_DEVICE_TOKEN_PREFIX = "hg_sdk_device_token"
+_SNAPPY_MAX_UNCOMPRESSED_BYTES = 2 * 1024 * 1024
 
 # Hypergryph cloud API error codes
 ERR_CODE_TOKEN_EXPIRED = frozenset({12006, 12007, 12008, 12010})
@@ -784,6 +798,257 @@ def _extract_welink_config_from_sdk_msg(
     }
 
 
+# ── Chromium Local Storage LevelDB Read-Only Fallback Scanner ──
+
+_LEVELDB_TABLE_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
+_HG_TOKEN_VALUE_RE = re.compile(r"^[A-Za-z0-9._:+/=-]{8,256}$")
+_ASCII_DEVICE_ID_RE = re.compile(
+    rb"hg_sdk_device_id[\x00-\x1f]{1,12}([0-9a-fA-F-]{16,64})"
+)
+_ASCII_DEVICE_TOKEN_RE = re.compile(
+    rb"(hg_sdk_device_token(?::[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{4,64})?)"
+    rb"[\x00-\x1f]{1,12}"
+    rb"([A-Za-z0-9._:+/=-]{16,256})"
+)
+_UTF16_MARKER_DEVICE_ID_RE = re.compile(
+    rb"hg_sdk_device_id.{1,12}?\x00((?:[0-9a-fA-F-]\x00){16,64})",
+    re.DOTALL,
+)
+_UTF16_MARKER_DEVICE_TOKEN_RE = re.compile(
+    rb"(hg_sdk_device_token(?::[A-Za-z0-9_-]{1,64}:[A-Za-z0-9_-]{4,64})?)"
+    rb".{1,12}?\x00((?:[A-Za-z0-9._:+/=-]\x00){16,256})",
+    re.DOTALL,
+)
+_UTF16_FULL_DEVICE_ID_RE = re.compile(
+    rb"h\x00g\x00_\x00s\x00d\x00k\x00_\x00d\x00e\x00v\x00i\x00c\x00e\x00_\x00i\x00d\x00"
+    rb".{0,16}?((?:[0-9a-fA-F-]\x00){16,64})",
+    re.DOTALL,
+)
+
+
+def _snappy_decompress(src: bytes, *, max_len: int = _SNAPPY_MAX_UNCOMPRESSED_BYTES) -> bytes | None:
+    """Minimal stdlib Snappy block decompressor for reading Chromium LevelDB ``.ldb`` data blocks."""
+    n = len(src)
+    if n == 0:
+        return None
+    pos = 0
+    uncompressed_len = 0
+    shift = 0
+    while pos < n and shift < 35:
+        b = src[pos]
+        pos += 1
+        uncompressed_len |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    else:
+        return None
+    if uncompressed_len <= 0 or uncompressed_len > max_len:
+        return None
+
+    out = bytearray()
+    while pos < n and len(out) < uncompressed_len:
+        tag = src[pos]
+        pos += 1
+        tag_type = tag & 0x03
+        if tag_type == 0:
+            lit_len = (tag >> 2) + 1
+            if lit_len > 60:
+                extra = lit_len - 60
+                if pos + extra > n:
+                    return None
+                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                pos += extra
+            if pos + lit_len > n or len(out) + lit_len > uncompressed_len:
+                return None
+            out.extend(src[pos : pos + lit_len])
+            pos += lit_len
+        else:
+            if tag_type == 1:
+                length = ((tag >> 2) & 0x07) + 4
+                if pos >= n:
+                    return None
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif tag_type == 2:
+                length = (tag >> 2) + 1
+                if pos + 2 > n:
+                    return None
+                offset = src[pos] | (src[pos + 1] << 8)
+                pos += 2
+            else:
+                length = (tag >> 2) + 1
+                if pos + 4 > n:
+                    return None
+                offset = int.from_bytes(src[pos : pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out) or len(out) + length > uncompressed_len:
+                return None
+            if offset >= length:
+                start = len(out) - offset
+                out.extend(out[start : start + length])
+            else:
+                for _ in range(length):
+                    out.append(out[-offset])
+    return bytes(out) if len(out) == uncompressed_len else None
+
+
+def _decode_leveldb_sstable_blocks(blob: bytes) -> list[bytes]:
+    """Extract and decompress LevelDB SSTable data blocks (for Chromium ``.ldb`` files)."""
+    if len(blob) < 48 or blob[-8:] != _LEVELDB_TABLE_MAGIC:
+        return []
+    blocks: list[bytes] = []
+    # Parse footer: metaindex BlockHandle + index BlockHandle (varint offset, varint size)
+    footer = blob[-48:-8]
+
+    def _read_varint(buf: bytes, idx: int) -> tuple[int, int] | None:
+        val = 0
+        shift = 0
+        while idx < len(buf) and shift < 64:
+            b = buf[idx]
+            idx += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val, idx
+            shift += 7
+        return None
+
+    def _read_handle(buf: bytes, idx: int) -> tuple[int, int, int] | None:
+        r1 = _read_varint(buf, idx)
+        if r1 is None:
+            return None
+        off, idx = r1
+        r2 = _read_varint(buf, idx)
+        if r2 is None:
+            return None
+        sz, idx = r2
+        return off, sz, idx
+
+    def _read_block(off: int, sz: int) -> bytes | None:
+        if off < 0 or sz <= 0 or off + sz + 5 > len(blob):
+            return None
+        raw = blob[off : off + sz]
+        comp_type = blob[off + sz]
+        if comp_type == 0:
+            return raw
+        if comp_type == 1:
+            return _snappy_decompress(raw)
+        return None
+
+    meta_h = _read_handle(footer, 0)
+    if meta_h is None:
+        return blocks
+    idx_h = _read_handle(footer, meta_h[2])
+    if idx_h is None:
+        return blocks
+    index_block = _read_block(idx_h[0], idx_h[1])
+    if not index_block or len(index_block) < 4:
+        return blocks
+
+    num_restarts = struct.unpack_from("<I", index_block, len(index_block) - 4)[0]
+    entries_end = len(index_block) - 4 - num_restarts * 4
+    if entries_end <= 0:
+        return blocks
+
+    pos = 0
+    while pos < entries_end and len(blocks) < 256:
+        r_shared = _read_varint(index_block, pos)
+        if r_shared is None:
+            break
+        _, pos = r_shared
+        r_non_shared = _read_varint(index_block, pos)
+        if r_non_shared is None:
+            break
+        non_shared, pos = r_non_shared
+        r_val_len = _read_varint(index_block, pos)
+        if r_val_len is None:
+            break
+        val_len, pos = r_val_len
+        pos += non_shared
+        if pos + val_len > entries_end:
+            break
+        val_slice = index_block[pos : pos + val_len]
+        pos += val_len
+        bh = _read_handle(val_slice, 0)
+        if bh is None:
+            continue
+        data_block = _read_block(bh[0], bh[1])
+        if data_block:
+            blocks.append(data_block)
+    return blocks
+
+
+def _extract_hg_device_entries_from_bytes(blob: bytes) -> dict[str, str]:
+    """Extract ``hg_sdk_device_id`` and ``hg_sdk_device_token[:hgId:appCode]`` from raw LevelDB bytes."""
+    found: dict[str, str] = {}
+    if not blob:
+        return found
+
+    for m in _ASCII_DEVICE_ID_RE.finditer(blob):
+        val = m.group(1).decode("ascii", errors="ignore").strip()
+        if _HG_TOKEN_VALUE_RE.match(val):
+            found[_HG_DEVICE_ID_KEY] = val
+
+    for m in _UTF16_MARKER_DEVICE_ID_RE.finditer(blob):
+        val = m.group(1).decode("utf-16le", errors="ignore").strip()
+        if _HG_TOKEN_VALUE_RE.match(val):
+            found[_HG_DEVICE_ID_KEY] = val
+
+    for m in _UTF16_FULL_DEVICE_ID_RE.finditer(blob):
+        val = m.group(1).decode("utf-16le", errors="ignore").strip()
+        if _HG_TOKEN_VALUE_RE.match(val):
+            found[_HG_DEVICE_ID_KEY] = val
+
+    for m in _ASCII_DEVICE_TOKEN_RE.finditer(blob):
+        key = m.group(1).decode("ascii", errors="ignore").strip()
+        val = m.group(2).decode("ascii", errors="ignore").strip()
+        if key.startswith(_HG_DEVICE_TOKEN_PREFIX) and _HG_TOKEN_VALUE_RE.match(val):
+            found[key] = val
+
+    for m in _UTF16_MARKER_DEVICE_TOKEN_RE.finditer(blob):
+        key = m.group(1).decode("ascii", errors="ignore").strip()
+        val = m.group(2).decode("utf-16le", errors="ignore").strip()
+        if key.startswith(_HG_DEVICE_TOKEN_PREFIX) and _HG_TOKEN_VALUE_RE.match(val):
+            found[key] = val
+
+    return found
+
+
+def _scan_chromium_profile_for_hg_device(profile_dir: Path | str | None) -> dict[str, str]:
+    """Read-only stdlib scan of Chromium Local Storage LevelDB for ``hg_sdk_device_id`` / ``hg_sdk_device_token*``."""
+    if not profile_dir:
+        return {}
+    base = Path(profile_dir).expanduser()
+    ldb_dirs = [
+        base / "Default" / "Local Storage" / "leveldb",
+        base / "Local Storage" / "leveldb",
+    ]
+    ldb_dir = next((d for d in ldb_dirs if d.is_dir()), None)
+    if ldb_dir is None:
+        return {}
+
+    candidates = sorted(
+        list(ldb_dir.glob("*.log")) + list(ldb_dir.glob("*.ldb")),
+        key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+        reverse=True,
+    )
+    merged: dict[str, str] = {}
+    for fpath in candidates[:16]:
+        try:
+            blob = fpath.read_bytes()
+        except OSError:
+            continue
+        file_entries = _extract_hg_device_entries_from_bytes(blob)
+        if fpath.suffix.lower() == ".ldb":
+            for blk in _decode_leveldb_sstable_blocks(blob):
+                file_entries.update(_extract_hg_device_entries_from_bytes(blk))
+        # Preserve values found in newer files while backfilling missing keys from older files
+        for k, v in file_entries.items():
+            if k not in merged:
+                merged[k] = v
+    return merged
+
+
 class HypergryphCloudHttpClient:
     """Pure-HTTP Hypergryph Cloud Endfield control-plane client (no Chromium needed)."""
 
@@ -792,6 +1057,7 @@ class HypergryphCloudHttpClient:
         *,
         account_tag: str = "default",
         sessions_dir: str | Path = "configs/cloud_sessions",
+        profile_dir: str | Path | None = None,
         resolution: tuple[int, int] = (1920, 1080),
         web_api_base: str = HYPERGRYPH_WEB_API_BASE,
         as_api_base: str = HYPERGRYPH_AS_API_BASE,
@@ -807,6 +1073,7 @@ class HypergryphCloudHttpClient:
     ):
         self.account_tag = sanitize_account_tag(account_tag)
         self.sessions_dir = Path(sessions_dir)
+        self.profile_dir: Path | None = Path(profile_dir) if profile_dir else None
         self.resolution = (int(resolution[0]), int(resolution[1]))
         self.web_api_base = web_api_base.rstrip("/")
         self.as_api_base = as_api_base.rstrip("/")
@@ -821,7 +1088,7 @@ class HypergryphCloudHttpClient:
         self._session = session or requests.Session()
         self._owns_session = session is None
 
-        # Persisted credentials loaded from Playwright storage snapshot
+        # Persisted credentials loaded from Playwright storage snapshot / Chromium LevelDB
         self.cookies: dict[str, str] = {}
         self.local_storage: dict[str, str] = {}
         self.device_id: str = ""
@@ -829,6 +1096,7 @@ class HypergryphCloudHttpClient:
 
         # Runtime auth & session state
         self.hg_token: str = ""
+        self.hg_id: str = ""
         self.hg_uid: str = ""
         self.oauth_code: str = ""
         self.u8_token: str = ""
@@ -852,8 +1120,57 @@ class HypergryphCloudHttpClient:
     def snapshot_path(self) -> Path:
         return self.sessions_dir / f"{self.account_tag}.json"
 
+    def _resolve_device_token(self, hg_id: str = "", app_code: str = "") -> str:
+        """Resolve ``hg_sdk_device_token`` matching ``hg-account-web-sdk@3.6.4`` key format.
+
+        Resolution priority:
+        1. Exact ``hg_sdk_device_token:{hgId}:{appCode}`` (official SDK key)
+        2. Any ``hg_sdk_device_token:*:{appCode}`` entry for this app
+        3. Bare ``hg_sdk_device_token`` / ``HG_SDK_DEVICE_TOKEN`` (legacy fallback)
+        4. Explicitly pre-populated ``self.device_token``
+        """
+        eff_app = str(app_code or self.hg_app_code or "").strip()
+        eff_hg_id = str(hg_id or self.hg_id or self.hg_uid or "").strip()
+        ls = self.local_storage or {}
+
+        if eff_hg_id and eff_app:
+            exact = str(ls.get(f"{_HG_DEVICE_TOKEN_PREFIX}:{eff_hg_id}:{eff_app}") or "").strip()
+            if exact:
+                return exact
+
+        if eff_app:
+            suffix = f":{eff_app}"
+            for key, val in ls.items():
+                if key.startswith(f"{_HG_DEVICE_TOKEN_PREFIX}:") and key.endswith(suffix):
+                    cleaned = str(val or "").strip()
+                    if cleaned:
+                        return cleaned
+
+        for key in (_HG_DEVICE_TOKEN_PREFIX, _HG_DEVICE_TOKEN_PREFIX.upper()):
+            cleaned = str(ls.get(key) or "").strip()
+            if cleaned:
+                return cleaned
+
+        return str(self.device_token or "").strip()
+
+    def _as_device_headers(self, *, json_body: bool = False) -> dict[str, str]:
+        """Return exact ``getDeviceHeaders()`` headers sent by ``hg-account-web-sdk@3.6.4``."""
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Origin": "https://endfield.hypergryph.com",
+            "Referer": "https://endfield.hypergryph.com/cloud/",
+            "X-DeviceModel": DEFAULT_AS_DEVICE_MODEL,
+            "X-DeviceType": DEFAULT_AS_DEVICE_TYPE,
+            "X-OSVer": DEFAULT_AS_OS_VER,
+            "X-DeviceId": self.device_id or "",
+            "X-Captcha-Version": DEFAULT_AS_CAPTCHA_VERSION,
+        }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
     def load_persisted_session(self, snapshot: dict[str, Any] | str | Path | None = None) -> dict[str, Any]:
-        """Load ``ACCOUNT`` cookie (.hypergryph.com) and localStorage (``hg_sdk_device_id``, ``hg_sdk_device_token``)."""
+        """Load ``ACCOUNT`` cookie (.hypergryph.com) and localStorage (``hg_sdk_device_id``, ``hg_sdk_device_token:*``)."""
         data: dict[str, Any]
         if isinstance(snapshot, dict):
             data = snapshot
@@ -881,10 +1198,6 @@ class HypergryphCloudHttpClient:
                 cookies_map[name] = value
 
         ls_map: dict[str, str] = {}
-        raw_ls = data.get("local_storage")
-        if isinstance(raw_ls, dict):
-            for k, v in raw_ls.items():
-                ls_map[str(k)] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
         for origin in data.get("origins") or []:
             if not isinstance(origin, dict):
                 continue
@@ -894,22 +1207,36 @@ class HypergryphCloudHttpClient:
             for entry in origin.get("localStorage") or []:
                 if isinstance(entry, dict) and entry.get("name"):
                     ls_map[str(entry["name"])] = str(entry.get("value") or "")
+        raw_ls = data.get("local_storage")
+        if isinstance(raw_ls, dict):
+            for k, v in raw_ls.items():
+                ls_map[str(k)] = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+
+        # Zero-relogin fallback: backfill missing hg_sdk_device_id / hg_sdk_device_token:*
+        # from the account's Chromium profile Local Storage LevelDB (read-only).
+        has_dev_id = bool(ls_map.get(_HG_DEVICE_ID_KEY) or ls_map.get(_HG_DEVICE_ID_KEY.upper()) or ls_map.get("device_id"))
+        has_dev_tok = any(
+            (k == _HG_DEVICE_TOKEN_PREFIX or k == _HG_DEVICE_TOKEN_PREFIX.upper() or k.startswith(f"{_HG_DEVICE_TOKEN_PREFIX}:"))
+            and str(v or "").strip()
+            for k, v in ls_map.items()
+        )
+        if (not has_dev_id or not has_dev_tok) and self.profile_dir is not None:
+            scanned = _scan_chromium_profile_for_hg_device(self.profile_dir)
+            if scanned:
+                for k, v in scanned.items():
+                    if not str(ls_map.get(k) or "").strip():
+                        ls_map[k] = v
 
         self.cookies = cookies_map
         self.local_storage = ls_map
         self.device_id = str(
-            ls_map.get("hg_sdk_device_id")
-            or ls_map.get("HG_SDK_DEVICE_ID")
+            ls_map.get(_HG_DEVICE_ID_KEY)
+            or ls_map.get(_HG_DEVICE_ID_KEY.upper())
             or ls_map.get("device_id")
             or self.device_id
             or uuid.uuid4().hex
         ).strip()
-        self.device_token = str(
-            ls_map.get("hg_sdk_device_token")
-            or ls_map.get("HG_SDK_DEVICE_TOKEN")
-            or self.device_token
-            or ""
-        ).strip()
+        self.device_token = self._resolve_device_token(self.hg_id or self.hg_uid, self.hg_app_code)
 
         account_cookie = cookies_map.get("ACCOUNT") or ""
         if not account_cookie and not self.hg_token:
@@ -1026,9 +1353,7 @@ class HypergryphCloudHttpClient:
             "Referer": "https://endfield.hypergryph.com/cloud/",
         }
         if self.device_id:
-            headers["X-Device-Id"] = self.device_id
-        if self.device_token:
-            headers["X-Device-Token"] = self.device_token
+            headers["X-DeviceId"] = self.device_id
 
         resp = self._session.post(
             f"{self.web_api_base}/account/info/hg/check",
@@ -1051,28 +1376,94 @@ class HypergryphCloudHttpClient:
         if not token:
             raise CloudLoginRequiredError("Hypergryph account/info/hg/check 未返回有效的 hg_token")
         self.hg_token = token
+        if data.get("hgId"):
+            self.hg_id = str(data["hgId"])
         if data.get("uid"):
             self.hg_uid = str(data["uid"])
         return token
+
+    def get_account_basic_info(self, hg_token: str | None = None) -> dict[str, Any]:
+        """Call ``GET as.hypergryph.com/user/info/v1/basic`` to obtain ``hgId`` for ``hg_sdk_device_token`` lookup."""
+        tok = str(hg_token or self.hg_token or "").strip()
+        if not tok:
+            raise CloudLoginRequiredError("缺少 hg_token，无法获取 Hypergryph 账号基础信息")
+        try:
+            resp = self._session.get(
+                f"{self.as_api_base}/user/info/v1/basic",
+                params={"token": tok},
+                headers=self._as_device_headers(),
+                cookies=dict(self.cookies),
+                timeout=self.timeout,
+            )
+        except TypeError:
+            # Backward compatibility with lightweight mock sessions whose get() only accepts (url, timeout=...)
+            resp = self._session.get(
+                f"{self.as_api_base}/user/info/v1/basic?{urlencode({'token': tok})}",
+                timeout=self.timeout,
+            )
+        if resp.status_code in (401, 403):
+            raise CloudLoginRequiredError(f"Hypergryph user/info/v1/basic 登录态已失效 (HTTP {resp.status_code})")
+        resp.raise_for_status()
+        body = resp.json()
+        if not isinstance(body, dict):
+            return {}
+        status = body.get("status", body.get("code", -1))
+        if status == AS_ERR_INVALID_TOKEN:
+            raise CloudLoginRequiredError(
+                f"Hypergryph user/info/v1/basic 失败 (status={status}): {body.get('msg') or ''}"
+            )
+        if status != 0:
+            logger.debug("Hypergryph user/info/v1/basic returned status=%s: %s", status, body.get("msg") or "")
+            return {}
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        hg_id = str(data.get("hgId") or "").strip()
+        if hg_id:
+            self.hg_id = hg_id
+            if not self.hg_uid:
+                self.hg_uid = hg_id
+            resolved_dev_tok = self._resolve_device_token(hg_id, self.hg_app_code)
+            if resolved_dev_tok:
+                self.device_token = resolved_dev_tok
+        return dict(data)
 
     def grant_silent(self, hg_token: str | None = None, *, grant_type: int = 0) -> dict[str, str]:
         """Call ``POST as.hypergryph.com/user/oauth2/v2/grant`` (grantSilent) -> ``{code, uid, token}``."""
         tok = str(hg_token or self.hg_token or "").strip()
         if not tok:
             raise CloudLoginRequiredError("缺少 hg_token，无法执行 grantSilent")
-        payload = {"token": tok, "appCode": self.hg_app_code, "type": int(grant_type)}
+        eff_type = int(grant_type)
+        dev_tok = self._resolve_device_token(self.hg_id or self.hg_uid, self.hg_app_code)
+        if dev_tok:
+            self.device_token = dev_tok
+        payload: dict[str, Any] = {"token": tok, "appCode": self.hg_app_code, "type": eff_type}
+        if eff_type == 0 and dev_tok:
+            payload["deviceToken"] = dev_tok
         resp = self._session.post(
             f"{self.as_api_base}/user/oauth2/v2/grant",
             json=payload,
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            cookies=dict(self.cookies),
+            headers=self._as_device_headers(json_body=True),
             timeout=self.timeout,
         )
         resp.raise_for_status()
         body = resp.json()
         status = body.get("status", body.get("code", -1))
         if status != 0:
+            msg = str(body.get("msg") or "")
+            if int(status) == AS_ERR_NEED_DEVICE_VERIFY:
+                if dev_tok:
+                    detail = (
+                        f"Hypergryph grantSilent 失败 (status=109): {msg or '需要进行设备验证'}"
+                        "（已携带 deviceToken 但服务端仍要求验证，请先在浏览器模式重新完成设备验证登录）"
+                    )
+                else:
+                    detail = (
+                        f"Hypergryph grantSilent 失败 (status=109): {msg or '需要进行设备验证'}"
+                        "（本地快照及浏览器配置均缺少 hg_sdk_device_token，请先在浏览器模式登录或运行一次以刷新设备凭证）"
+                    )
+                raise CloudLoginRequiredError(detail)
             raise CloudLoginRequiredError(
-                f"Hypergryph grantSilent 失败 (status={status}): {body.get('msg') or ''}"
+                f"Hypergryph grantSilent 失败 (status={status}): {msg}"
             )
         data = body.get("data") or {}
         code = str(data.get("code") or "").strip()
@@ -1086,15 +1477,28 @@ class HypergryphCloudHttpClient:
         return {"code": code, "uid": uid, "token": new_token}
 
     def token_by_oauth2_code(self, oauth_code: str | None = None) -> dict[str, str]:
-        """Exchange OAuth2 code at ``u8.hypergryph.com`` for U8 token + uid."""
+        """Exchange OAuth2 code at ``POST u8.hypergryph.com/u8/user/auth/v2/token_by_channel_token``."""
         code = str(oauth_code or self.oauth_code or "").strip()
         if not code:
             raise CloudLoginRequiredError("缺少 OAuth2 code，无法换取 U8 token")
-        payload = {"appCode": self.u8_app_code, "oauthCode": code}
+        payload = {
+            "appCode": self.u8_app_code,
+            "channelMasterId": DEFAULT_U8_CHANNEL_MASTER_ID,
+            "channelToken": {"type": 1, "code": code},
+            "type": 0,
+            "platform": DEFAULT_U8_PLATFORM,
+        }
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Origin": "https://endfield.hypergryph.com",
+            "Referer": "https://endfield.hypergryph.com/cloud/",
+            "X-Captcha-Version": DEFAULT_AS_CAPTCHA_VERSION,
+        }
         resp = self._session.post(
-            f"{self.u8_api_base}/u8/user/v1/token_by_oauth2_code",
+            f"{self.u8_api_base}/u8/user/auth/v2/token_by_channel_token",
             json=payload,
-            headers={"Accept": "application/json", "Content-Type": "application/json"},
+            headers=headers,
             timeout=self.timeout,
         )
         resp.raise_for_status()
@@ -1176,10 +1580,11 @@ class HypergryphCloudHttpClient:
         }
 
     def authenticate(self, snapshot: dict[str, Any] | str | Path | None = None) -> dict[str, Any]:
-        """Execute full pure-HTTP auth exchange chain: snapshot -> hg/check -> grantSilent -> u8 -> exchange."""
+        """Execute full pure-HTTP auth exchange chain: snapshot -> hg/check -> basic(hgId) -> grantSilent -> u8 -> exchange."""
         if snapshot is not None or (not self.cookies and not self.hg_token):
             self.load_persisted_session(snapshot)
         hg_tok = self.check_account_cookie()
+        self.get_account_basic_info(hg_tok)
         grant = self.grant_silent(hg_tok)
         u8 = self.token_by_oauth2_code(grant["code"])
         return self.exchange_cloud_session(hg_tok, u8["token"])

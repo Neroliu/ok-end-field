@@ -52,6 +52,7 @@ from plugins.headless_cloud.config_overlay import (
 from plugins.headless_cloud.headless_browser import (
     HeadlessBrowserCaptureMethod,
     ensure_loopback_no_proxy,
+    resolve_profile_dir,
     sanitize_account_tag,
 )
 from plugins.headless_cloud.hooks import (
@@ -373,9 +374,14 @@ class HeadlessRuntime:
         with self._browser_lock:
             self._stop_task_browser_locked()
             native_cap = NativeStreamCaptureMethod(native_cfg, self.exit_event)
+            profile_dir = resolve_profile_dir(
+                cloud_cfg.get("profile_root") or "cache/playwright_headless",
+                effective_tag,
+            )
             http_client = HypergryphCloudHttpClient(
                 account_tag=effective_tag,
                 sessions_dir=self.configs_dir / "cloud_sessions",
+                profile_dir=profile_dir,
                 resolution=(w, h),
             )
             native_cloud = NativeCloudSessionManager(
