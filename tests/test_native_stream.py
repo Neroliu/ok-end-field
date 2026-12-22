@@ -32,13 +32,16 @@ from plugins.headless_cloud.native_stream import (
     CGMF_FORMAT_BGR24,
     CGMF_MAGIC_BYTES_BE,
     CGMF_MAGIC_BYTES_LE,
+    DEFAULT_WELINK_SDK_VERSION,
     HypergryphCloudHttpClient,
     NativeCloudSessionManager,
     NativeStreamCaptureMethod,
     NativeStreamInteraction,
+    build_welink_client_sdp_info,
     compute_hypergryph_signature,
     decrypt_jwe_ecdh_es,
     encrypt_jwe_ecdh_es,
+    extract_welink_dispatch,
     generate_ecdh_p256_keypair,
     parse_cgmf_frame,
     probe_native_sidecar,
@@ -1259,4 +1262,201 @@ def test_runtime_browser_mode_default_stays_untouched(tmp_path: Path, monkeypatc
     assert calls[:3] == ["browser_start", "browser_enter", "exec:DailyTask"]
     assert rt._native_cloud is None
     assert rt._active_transport_mode == "browser"
+
+
+# ── 6. WeLink 5.15+/5.17+ Alignment: multi-ISP gsIp, gsVer>=5 gsPort, client sdpInfo, keyed/unkeyed RPCs ──
+
+
+def test_extract_welink_dispatch_multi_isp_gsver5_and_client_sdp_info():
+    tenant = {
+        "tenant_key": "tk_endfield_live",
+        "host_url": "https://paas-sdk.vlinkcloud.cn",
+        "game_id": "gid_ef",
+    }
+
+    # Case 1: Multi-ISP gsIp JSON array string + gsVer >= 5 -> gsPort + omitted sdpInfo
+    multi_isp_list = [
+        {"type": "CTCC", "lineIp": "11.22.33.44"},
+        {"type": "CUCC", "lineIp": "55.66.77.88"},
+    ]
+    sdk_msg_v5 = {
+        "signalDomain": "wss://webrtc-signaling.vlinkcloud.cn",
+        "gsIp": json.dumps(multi_isp_list),
+        "webRtcPort": 18888,
+        "gsVer": "5.2.1",
+        "gsPort": 29999,
+        "packedData": "opaque-packed-data",
+        "userId": "u_12345",
+        "gsmToken": "gsm_tok_abc",
+        "playerId": "p_99",
+        "playerRole": 0,
+        "codecType": "18",
+        "auth": "a1",
+        "verify": "v1",
+    }
+    cfg = extract_welink_dispatch(json.dumps(sdk_msg_v5), tenant_info=tenant, resolution=(1920, 1080))
+    assert cfg["ws_url"] == "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy"
+    assert cfg["signal_domain"] == "wss://webrtc-signaling.vlinkcloud.cn"
+    # Multi-ISP gsIp must stay valid JSON array for Go ResolveGSIP, and gs_url must NOT be broken ws://[{...}]
+    assert json.loads(cfg["gs_ip"]) == multi_isp_list
+    assert cfg["gs_url"] == ""
+    # gsVer >= 5 overrides webRtcPort with gsPort
+    assert cfg["gs_ver"] == "5.2.1"
+    assert cfg["gs_port"] == 29999
+    assert cfg["webrtc_port"] == 29999
+    assert cfg["isp_url"] == "https://paas-sdk.vlinkcloud.cn"
+    assert cfg["tenant_key"] == "tk_endfield_live"
+    assert cfg["is_old_gs"] is False
+    assert cfg["user_id"] == "u_12345"
+    assert cfg["gsm_token"] == "gsm_tok_abc"
+    assert cfg["player_id"] == "p_99"
+    assert cfg["player_role"] == "0"
+    assert cfg["codec_type"] == 18
+    assert cfg["sdk_version"] == DEFAULT_WELINK_SDK_VERSION
+    # Client-built sdp_info matches live WelinkCloudGame 5.17.6 getSDPInfo()
+    sdp = cfg["sdp_info"]
+    assert sdp["local"]["v"] == DEFAULT_WELINK_SDK_VERSION
+    assert sdp["local"]["decode"] == 18
+    assert sdp["local"]["screen_width"] == 1920
+    assert sdp["local"]["screen_height"] == 1080
+    assert sdp["local"]["audio_format"] == "opus"
+    assert sdp["user"] == {"u": "u_12345", "t": "gsm_tok_abc", "p": "p_99", "r": "0"}
+    assert sdp["function"]["input_ver"] == [1, 2, 3]
+    assert sdp["function"]["support_cmd_v2"] is True
+    assert sdp["net"] == {"t": "connected"}
+
+    # Case 2: Already-parsed Python list gsIp + nested dispatchResult.dispatchMsg
+    nested_msg = {
+        "dispatchResult": {
+            "dispatchMsg": json.dumps(
+                {
+                    "gsIp": multi_isp_list,
+                    "webRtcPort": 17777,
+                    "gsVer": "4.9.0",
+                    "gsPort": 29999,
+                    "packedData": "packed-nested",
+                }
+            )
+        }
+    }
+    cfg2 = extract_welink_dispatch(nested_msg, tenant_info=tenant)
+    assert json.loads(cfg2["gs_ip"]) == multi_isp_list
+    assert cfg2["gs_url"] == ""
+    # gsVer < 5 keeps webRtcPort
+    assert cfg2["webrtc_port"] == 17777
+    assert cfg2["gs_ver"] == "4.9.0"
+    assert cfg2["gs_port"] == 29999
+    assert cfg2["packed_data"] == "packed-nested"
+
+    # Case 3: Single IP + gsVer >= 5 builds ws://<ip>:<gsPort>
+    single_v5 = {
+        "gsIp": "10.99.88.77",
+        "webRtcPort": 18000,
+        "gsVer": "5.0.0",
+        "gsPort": 28000,
+        "packedData": "p5",
+    }
+    cfg3 = extract_welink_dispatch(single_v5, tenant_info=tenant, resolution=(1280, 720))
+    assert cfg3["gs_ip"] == "10.99.88.77"
+    assert cfg3["webrtc_port"] == 28000
+    assert cfg3["gs_url"] == "ws://10.99.88.77:28000"
+    assert cfg3["sdp_info"]["local"]["screen_width"] == 1280
+    assert cfg3["sdp_info"]["local"]["screen_height"] == 720
+
+    # Direct helper check
+    direct_sdp = build_welink_client_sdp_info(width=1920, height=1080, codec_type=18, user_id="u1")
+    assert direct_sdp["user"]["u"] == "u1"
+    assert direct_sdp["local"]["sample_rate"] == 48000
+
+
+def test_native_gamedata_handles_keyed_unkeyed_and_proto_ready(mock_sidecar: MockSidecarServer, tmp_path: Path):
+    """Verify fixed Go welink events: game_data_with_key, unkeyed game_data (JSON & bare string), and proto_ready."""
+    _write_test_snapshot(tmp_path, "acc_rpc")
+    fake_sess = _MockHypergryphSession()
+    http_client = HypergryphCloudHttpClient(account_tag="acc_rpc", sessions_dir=tmp_path, session=fake_sess)
+    http_client.authenticate()
+
+    # Verify dispatch_session default biz_data uses live WeLink 5.17.6 clientVer & isOneLine
+    http_client.dispatch_session(node_id="shanghai-01")
+    disp_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/session/dispatch"][-1]
+    biz_obj = json.loads(disp_call["body"]["biz_data"])
+    assert biz_obj["clientVer"] == DEFAULT_WELINK_SDK_VERSION
+    assert biz_obj["isOneLine"] == 1
+
+    cap = NativeStreamCaptureMethod(
+        {
+            "resolution": (1920, 1080),
+            "account_tag": "acc_rpc",
+            "native_sidecar_url": mock_sidecar.base_url,
+            "native_sidecar_token": mock_sidecar.token,
+        },
+        threading.Event(),
+    )
+    cap.start_session(
+        extract_welink_dispatch(fake_sess.schedule_payload, tenant_info=http_client.tenant_info),
+        game_data_handler=http_client.handle_game_data_event,
+        connect_timeout=5.0,
+    )
+    try:
+        # 1) proto_ready (sent twice to simulate WS reconnect replay) -> sends PipelineConnected ONCE
+        mock_sidecar.push_event({"type": "proto_ready", "payload": "5.17.6"})
+        mock_sidecar.push_event({"type": "proto_ready", "payload": "5.17.6"})
+
+        # 2) Keyed game_data_with_key (Go BusinessData + inner SimpleCmd Arg2="wl*")
+        mock_sidecar.push_event(
+            {
+                "type": "game_data_with_key",
+                "key": "RequestLaunchInfo",
+                "payload": json.dumps({"eventId": 201, "key": "RequestLaunchInfo", "data": {}}),
+            }
+        )
+
+        # 3) Unkeyed game_data with JSON string payload (no top-level "key")
+        mock_sidecar.push_event(
+            {
+                "type": "game_data",
+                "payload": json.dumps({"eventId": 202, "key": "RequestLogin", "data": {}}),
+            }
+        )
+
+        # 4) Unkeyed game_data with bare RPC string payload (no top-level "key")
+        mock_sidecar.push_event(
+            {
+                "type": "game_data",
+                "payload": "GetSafeArea",
+            }
+        )
+
+        deadline = time.monotonic() + 5.0
+        while len(mock_sidecar.game_data_posts) < 4 and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        # Give a tiny grace window to confirm duplicate proto_ready did NOT trigger a 5th post
+        time.sleep(0.15)
+        assert len(mock_sidecar.game_data_posts) == 4
+
+        by_key = {item["key"]: json.loads(item["payload"]) for item in mock_sidecar.game_data_posts}
+        assert set(by_key.keys()) == {
+            "PipelineConnected",
+            "OnRequestLaunchInfo",
+            "OnLoginResult",
+            "OnGetSafeArea",
+        }
+        assert by_key["PipelineConnected"]["isGlobalEvent"] is True
+        assert by_key["PipelineConnected"]["eventId"] == 0
+        assert by_key["PipelineConnected"]["data"]["loginInfo"]["msg"]["isSuc"] is True
+
+        assert by_key["OnRequestLaunchInfo"]["isGlobalEvent"] is False
+        assert by_key["OnRequestLaunchInfo"]["eventId"] == 201
+        assert by_key["OnRequestLaunchInfo"]["data"]["loginInfo"]["msg"]["isSuc"] is True
+
+        assert by_key["OnLoginResult"]["eventId"] == 202
+        assert by_key["OnLoginResult"]["data"]["code"] == 0
+        assert by_key["OnLoginResult"]["data"]["msg"]["isSuc"] is True
+
+        assert by_key["OnGetSafeArea"]["eventId"] == 0
+        assert by_key["OnGetSafeArea"]["data"]["displayResolution"] == {"width": 1920, "height": 1080}
+    finally:
+        cap.close()
+
 

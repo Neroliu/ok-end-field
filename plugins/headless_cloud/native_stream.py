@@ -67,6 +67,7 @@ HYPERGRYPH_CLOUD_API_BASE = "https://cloud-game.hypergryph.com"
 WELINK_PING_CONFIG_BASE = "https://paas-sdk-config.vlinkcloud.cn"
 DEFAULT_WELINK_WS_URL = "wss://webrtc-signaling.vlinkcloud.cn/ws-proxy"
 DEFAULT_WELINK_ISP_URL = "https://paas-sdk.vlinkcloud.cn"
+DEFAULT_WELINK_SDK_VERSION = "5.17.6.261207134815-wlweb-release"
 
 DEFAULT_SERVER_APP_CODE = "be6ybz1j0UpYIS8V"
 DEFAULT_HG_APP_CODE = "dd7b852d5f1dd9da"
@@ -565,9 +566,12 @@ class CgmSidecarHttpClient:
         timeout: float = 5.0,
     ) -> bool:
         payload_str = payload if isinstance(payload, str) else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        body: dict[str, Any] = {"payload": payload_str}
+        if key:
+            body["key"] = str(key)
         resp = self._session.post(
             f"{self.base_url}/api/sessions/{session_id}/game_data",
-            json={"key": str(key), "payload": payload_str},
+            json=body,
             headers=self._headers(json_body=True),
             timeout=max(0.5, float(timeout)),
         )
@@ -714,10 +718,102 @@ def _parse_wallet_to_cloud_quota(wallet: dict[str, Any]) -> dict[str, Any]:
     return quota
 
 
+def _parse_major_version(ver: Any) -> int:
+    text = str(ver or "").strip()
+    if not text:
+        return 0
+    head = text.split(".", 1)[0].strip()
+    try:
+        return int(head)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(str(val).strip())
+    except (TypeError, ValueError):
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return default
+
+
+def _normalize_welink_gs_ip(raw_gs_ip: Any) -> tuple[str, bool]:
+    """Normalize WeLink ``gsIp`` (plain IP string or multi-ISP JSON array) for ``cgm-webrtc``.
+
+    Returns ``(gs_ip_str, is_multi_isp)``. When ``gsIp`` is a multi-ISP list
+    (``[{"type": "...", "lineIp": "..."}]``), it is kept as a valid JSON array string so
+    ``cgm-webrtc`` can resolve the optimal line via ``POST {isp_url}/sdk_api/web/getIsp``
+    with fallback to the first ``lineIp``.
+    """
+    if isinstance(raw_gs_ip, list):
+        if raw_gs_ip:
+            return json.dumps(raw_gs_ip, separators=(",", ":"), ensure_ascii=False), True
+        return "", False
+    text = str(raw_gs_ip or "").strip()
+    if not text:
+        return "", False
+    if text.startswith("[") or '"lineIp"' in text or '"type"' in text:
+        try:
+            loaded = json.loads(text)
+            if isinstance(loaded, list) and loaded:
+                return json.dumps(loaded, separators=(",", ":"), ensure_ascii=False), True
+        except Exception:
+            pass
+    return text, False
+
+
+def build_welink_client_sdp_info(
+    *,
+    width: int = 1920,
+    height: int = 1080,
+    codec_type: int = 18,
+    sdk_version: str = DEFAULT_WELINK_SDK_VERSION,
+    user_id: str = "",
+    gsm_token: str = "",
+    player_id: str = "",
+    player_role: str = "",
+) -> dict[str, Any]:
+    """Build live WelinkCloudGame 5.17.x client ``sdpInfo`` JSON matching ``endfield.hypergryph.com/cloud``."""
+    return {
+        "local": {
+            "v": str(sdk_version or DEFAULT_WELINK_SDK_VERSION),
+            "os": "Windows",
+            "t": "h5",
+            "dpi": 0,
+            "decode": int(codec_type) if int(codec_type or 0) > 0 else 18,
+            "sample_rate": 48000,
+            "channel": 2,
+            "audio_format": "opus",
+            "screen_width": int(width) if int(width or 0) > 0 else 1920,
+            "screen_height": int(height) if int(height or 0) > 0 else 1080,
+        },
+        "user": {
+            "u": str(user_id or ""),
+            "t": str(gsm_token or ""),
+            "p": str(player_id or ""),
+            "r": str(player_role or ""),
+        },
+        "function": {
+            "tr_file_pb": 0,
+            "tr_json_pb": 0,
+            "input_ver": [1, 2, 3],
+            "support_cmd_v2": True,
+        },
+        "net": {
+            "t": "connected",
+        },
+    }
+
+
 def _extract_welink_config_from_sdk_msg(
     sdk_msg: Any,
     *,
     tenant_info: dict[str, Any] | None = None,
+    resolution: tuple[int, int] = (1920, 1080),
 ) -> dict[str, Any]:
     """Parse Hypergryph ``sdk_msg`` (schedule JSON or dict) into ``cgm-webrtc`` ``welink`` payload."""
     parsed: dict[str, Any]
@@ -731,71 +827,132 @@ def _extract_welink_config_from_sdk_msg(
     else:
         raise RuntimeError(f"Unsupported sdk_msg type: {type(sdk_msg).__name__}")
 
-    # Schedule payload may be nested under ``schedule`` or ``data`` or flat at top level
-    nested = parsed.get("schedule") if isinstance(parsed.get("schedule"), dict) else None
-    if nested is None and isinstance(parsed.get("schedule"), str):
-        try:
-            nested = json.loads(parsed["schedule"])
-        except Exception:
-            nested = None
+    def _maybe_unwrap_dict(val: Any) -> dict[str, Any] | None:
+        if isinstance(val, dict):
+            return val
+        if isinstance(val, str) and val.strip().startswith("{"):
+            try:
+                loaded = json.loads(val)
+                if isinstance(loaded, dict):
+                    return loaded
+            except Exception:
+                return None
+        return None
+
+    # Schedule payload may be nested under ``schedule``, ``dispatchResult.dispatchMsg``,
+    # ``dispatchMsg``, or flat at top level.
+    nested = _maybe_unwrap_dict(parsed.get("schedule"))
+    if nested is None:
+        disp_res = _maybe_unwrap_dict(parsed.get("dispatchResult"))
+        if disp_res is not None:
+            nested = _maybe_unwrap_dict(disp_res.get("dispatchMsg")) or disp_res
+    if nested is None:
+        nested = _maybe_unwrap_dict(parsed.get("dispatchMsg"))
     src = nested if isinstance(nested, dict) else parsed
 
-    gs_ip = str(src.get("gsIp") or src.get("gs_ip") or parsed.get("gsIp") or parsed.get("gs_ip") or "").strip()
-    webrtc_port = int(src.get("webRtcPort") or src.get("webrtc_port") or parsed.get("webRtcPort") or parsed.get("webrtc_port") or 0)
-    gs_url = str(src.get("gsUrl") or src.get("gs_url") or parsed.get("gsUrl") or parsed.get("gs_url") or "").strip()
-    if not gs_url and gs_ip and webrtc_port > 0:
-        gs_url = f"ws://{gs_ip}:{webrtc_port}"
+    def _pick(*keys: str) -> Any:
+        for container in (src, parsed):
+            for k in keys:
+                if k in container and container[k] is not None and container[k] != "":
+                    return container[k]
+        return None
 
-    ws_url = str(
-        src.get("wsUrl")
-        or src.get("ws_url")
-        or parsed.get("wsUrl")
-        or parsed.get("ws_url")
-        or DEFAULT_WELINK_WS_URL
-    ).strip()
+    gs_ip, is_multi_isp = _normalize_welink_gs_ip(_pick("gsIp", "gs_ip"))
+    raw_webrtc_port = _safe_int(_pick("webRtcPort", "webrtc_port", "webrtcPort"), 0)
+    gs_ver = str(_pick("gsVer", "gs_ver") or "").strip()
+    gs_port = _safe_int(_pick("gsPort", "gs_port"), 0)
+    effective_port = (
+        gs_port if (_parse_major_version(gs_ver) >= 5 and gs_port > 0) else (raw_webrtc_port or gs_port)
+    )
+
+    gs_url = str(_pick("gsUrl", "gs_url") or "").strip()
+    if "[" in gs_url or '"' in gs_url:
+        gs_url = ""
+    if not gs_url and not is_multi_isp and gs_ip and effective_port > 0:
+        gs_url = f"ws://{gs_ip}:{effective_port}"
+
+    signal_domain = str(_pick("signalDomain", "signal_domain") or "").strip()
+    ws_url = str(_pick("wsUrl", "ws_url") or "").strip()
+    if not ws_url:
+        if signal_domain:
+            ws_url = signal_domain.rstrip("/")
+            if not ws_url.endswith("/ws-proxy"):
+                ws_url = f"{ws_url}/ws-proxy"
+        else:
+            ws_url = DEFAULT_WELINK_WS_URL
 
     t_info = tenant_info or {}
     isp_url = str(
-        src.get("ispUrl")
-        or src.get("IspUrl")
-        or src.get("isp_url")
-        or parsed.get("ispUrl")
+        _pick("ispUrl", "IspUrl", "isp_url")
         or t_info.get("host_url")
         or DEFAULT_WELINK_ISP_URL
     ).strip()
+    tenant_key = str(_pick("tenantKey", "tenant_key") or t_info.get("tenant_key") or "").strip()
+    is_old_gs = bool(_pick("isOldGS", "is_old_gs") or False)
 
-    packed_data = src.get("packedData") if src.get("packedData") is not None else src.get("packed_data")
-    if packed_data is None:
-        packed_data = parsed.get("packedData") if parsed.get("packedData") is not None else parsed.get("packed_data")
+    packed_data = _pick("packedData", "packed_data")
     if isinstance(packed_data, (dict, list)):
         packed_data = json.dumps(packed_data, separators=(",", ":"), ensure_ascii=False)
     packed_data_str = str(packed_data or "")
 
-    sdp_info = src.get("sdpInfo") if src.get("sdpInfo") is not None else src.get("sdp_info")
-    if sdp_info is None:
-        sdp_info = parsed.get("sdpInfo") if parsed.get("sdpInfo") is not None else parsed.get("sdp_info")
+    user_id = str(_pick("userId", "user_id") or "").strip()
+    gsm_token = str(_pick("gsmToken", "gsm_token") or "").strip()
+    player_id = str(_pick("playerId", "player_id") or "").strip()
+    raw_player_role = _pick("playerRole", "player_role")
+    player_role = "" if raw_player_role is None else str(raw_player_role).strip()
+    codec_type = _safe_int(_pick("codecType", "codec_type"), 18) or 18
+    sdk_version = str(_pick("sdkVersion", "sdk_version") or DEFAULT_WELINK_SDK_VERSION).strip()
+
+    sdp_info = _pick("sdpInfo", "sdp_info")
     if isinstance(sdp_info, str):
         try:
-            sdp_info = json.loads(sdp_info)
+            loaded_sdp = json.loads(sdp_info)
+            sdp_info = loaded_sdp if isinstance(loaded_sdp, dict) else {}
         except Exception:
-            sdp_info = {"raw": sdp_info}
-    if not isinstance(sdp_info, dict):
-        sdp_info = {}
+            sdp_info = {}
+    if not isinstance(sdp_info, dict) or not sdp_info:
+        w, h = int(resolution[0]), int(resolution[1])
+        sdp_info = build_welink_client_sdp_info(
+            width=w,
+            height=h,
+            codec_type=codec_type,
+            sdk_version=sdk_version,
+            user_id=user_id,
+            gsm_token=gsm_token,
+            player_id=player_id,
+            player_role=player_role,
+        )
 
-    auth = str(src.get("auth") or parsed.get("auth") or "").strip()
-    verify = str(src.get("verify") or parsed.get("verify") or "").strip()
+    auth = str(_pick("auth") or "").strip()
+    verify = str(_pick("verify") or "").strip()
 
-    return {
+    result: dict[str, Any] = {
         "ws_url": ws_url,
         "gs_url": gs_url,
         "gs_ip": gs_ip,
-        "webrtc_port": webrtc_port,
+        "webrtc_port": effective_port,
+        "gs_ver": gs_ver,
+        "gs_port": gs_port,
         "isp_url": isp_url,
+        "tenant_key": tenant_key,
+        "is_old_gs": is_old_gs,
         "packed_data": packed_data_str,
         "sdp_info": sdp_info,
+        "user_id": user_id,
+        "gsm_token": gsm_token,
+        "player_id": player_id,
+        "player_role": player_role,
+        "codec_type": codec_type,
+        "sdk_version": sdk_version,
         "auth": auth,
         "verify": verify,
     }
+    if signal_domain:
+        result["signal_domain"] = signal_domain
+    return result
+
+
+extract_welink_dispatch = _extract_welink_config_from_sdk_msg
 
 
 # ── Chromium Local Storage LevelDB Read-Only Fallback Scanner ──
@@ -1107,6 +1264,7 @@ class HypergryphCloudHttpClient:
         self.current_session_id: str = ""
         self.queue_info: dict[str, Any] | None = None
         self._time_offset_sec: int = 0
+        self._pipeline_connected_sessions: set[str] = set()
 
     def close(self) -> None:
         if self._owns_session:
@@ -1654,7 +1812,15 @@ class HypergryphCloudHttpClient:
         w, h = self.resolution
         if not biz_data:
             biz_data = json.dumps(
-                {"clientVer": "5.17.6", "os": "Linux", "osCategory": "H5", "ping": 30},
+                {
+                    "btype": "",
+                    "os": "Windows",
+                    "osVer": "",
+                    "clientVer": DEFAULT_WELINK_SDK_VERSION,
+                    "osCategory": "H5",
+                    "isOneLine": 1,
+                    "extSDK": json.dumps({"certHash": True}, separators=(",", ":")),
+                },
                 separators=(",", ":"),
             )
         payload = {
@@ -1750,7 +1916,11 @@ class HypergryphCloudHttpClient:
                 sdk_msg = data.get("sdk_msg")
                 if sdk_msg:
                     self.queue_info = None
-                    return _extract_welink_config_from_sdk_msg(sdk_msg, tenant_info=self.tenant_info)
+                    return _extract_welink_config_from_sdk_msg(
+                        sdk_msg,
+                        tenant_info=self.tenant_info,
+                        resolution=self.resolution,
+                    )
                 if session_id:
                     self.queue_info = {
                         "session_id": session_id,
@@ -1798,7 +1968,11 @@ class HypergryphCloudHttpClient:
                 sdk_msg = data.get("sdk_msg")
                 if sdk_msg:
                     self.queue_info = None
-                    return _extract_welink_config_from_sdk_msg(sdk_msg, tenant_info=self.tenant_info)
+                    return _extract_welink_config_from_sdk_msg(
+                        sdk_msg,
+                        tenant_info=self.tenant_info,
+                        resolution=self.resolution,
+                    )
                 self.queue_info = {
                     "session_id": session_id,
                     "status": data.get("status"),
@@ -1851,6 +2025,35 @@ class HypergryphCloudHttpClient:
                 logger.warning("Fresh grantSilent for in-band game login failed (%s); falling back to cached code", err)
         return self.oauth_code
 
+    def _build_launch_info_data(self) -> dict[str, Any]:
+        w, h = self.resolution
+        display_res = {"width": w, "height": h}
+        safe_area = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+        code = self._fresh_oauth_code_for_game()
+        login_info = (
+            {"code": 0, "msg": {"code": code, "isSuc": True, "type": 1}}
+            if code
+            else {"code": 2, "msg": {"code": "", "isSuc": False, "type": 1}}
+        )
+        device_props = json.dumps(
+            {
+                "#os": "Linux",
+                "#device_id": self.device_id or "okef-native-web",
+                "#channel1": "1",
+                "#channel2": "87101098",
+            },
+            separators=(",", ":"),
+        )
+        return {
+            "platform": 7,
+            "deviceProperties": device_props,
+            "dpi": 1,
+            "displayResolution": display_res,
+            "safeArea": safe_area,
+            "isWeb": True,
+            "loginInfo": login_info,
+        }
+
     def build_game_data_reply(
         self,
         key: str,
@@ -1870,10 +2073,16 @@ class HypergryphCloudHttpClient:
             except Exception:
                 parsed_payload = {}
 
-        eff_event_id = int(parsed_payload.get("eventId") or event_id or 0)
+        eff_event_id = _safe_int(
+            parsed_payload.get("eventId")
+            if parsed_payload.get("eventId") is not None
+            else (parsed_payload.get("event_id") if parsed_payload.get("event_id") is not None else event_id),
+            0,
+        )
         w, h = self.resolution
         display_res = {"width": w, "height": h}
         safe_area = {"left": 0, "top": 0, "right": 0, "bottom": 0}
+        is_global_event = False
 
         if key == "GetSafeArea":
             receiver = "OnGetSafeArea"
@@ -1891,30 +2100,12 @@ class HypergryphCloudHttpClient:
             )
         elif key == "RequestLaunchInfo":
             receiver = "OnRequestLaunchInfo"
-            code = self._fresh_oauth_code_for_game()
-            login_info = (
-                {"code": 0, "msg": {"code": code, "isSuc": True, "type": 1}}
-                if code
-                else {"code": 2, "msg": {"code": "", "isSuc": False, "type": 1}}
-            )
-            device_props = json.dumps(
-                {
-                    "#os": "Linux",
-                    "#device_id": self.device_id or "okef-native-web",
-                    "#channel1": "1",
-                    "#channel2": "87101098",
-                },
-                separators=(",", ":"),
-            )
-            reply_data = {
-                "platform": 7,
-                "deviceProperties": device_props,
-                "dpi": 1,
-                "displayResolution": display_res,
-                "safeArea": safe_area,
-                "isWeb": True,
-                "loginInfo": login_info,
-            }
+            reply_data = self._build_launch_info_data()
+        elif key == "PipelineConnected":
+            receiver = "PipelineConnected"
+            is_global_event = True
+            eff_event_id = 0
+            reply_data = self._build_launch_info_data()
         else:
             return None
 
@@ -1922,7 +2113,7 @@ class HypergryphCloudHttpClient:
             "data": reply_data,
             "code": 0,
             "eventId": eff_event_id,
-            "isGlobalEvent": False,
+            "isGlobalEvent": is_global_event,
             "key": receiver,
             "message": "success",
         }
@@ -1934,22 +2125,79 @@ class HypergryphCloudHttpClient:
         sidecar: CgmSidecarHttpClient,
         session_id: str,
     ) -> bool:
-        """Process an incoming sidecar ``/events`` message and post reply via ``POST /api/sessions/{id}/game_data``."""
+        """Process an incoming sidecar ``/events`` message and post reply via ``POST /api/sessions/{id}/game_data``.
+
+        Handles:
+        - ``proto_ready`` -> sends proactive ``PipelineConnected`` once per session (matching live web client)
+        - keyed ``game_data_with_key`` (``key`` + JSON ``payload``)
+        - unkeyed ``game_data`` (JSON string ``payload`` carrying ``{"key": ...}``, or bare RPC name string)
+        """
         if not isinstance(event, dict):
             return False
+
+        ev_type = str(event.get("type") or event.get("event") or "").strip().lower()
+        if ev_type == "proto_ready":
+            if session_id in self._pipeline_connected_sessions:
+                return False
+            self._pipeline_connected_sessions.add(session_id)
+            built = self.build_game_data_reply("PipelineConnected")
+            if built is None:
+                return False
+            receiver_key, envelope = built
+            logger.info("Sending proactive PipelineConnected on proto_ready for session %s", session_id)
+            return sidecar.send_game_data(session_id, receiver_key, envelope)
+
         key = str(event.get("key") or event.get("data_key") or "").strip()
         payload = event.get("payload") if "payload" in event else event.get("data")
-        event_id = int(event.get("eventId") or event.get("event_id") or 0)
-        if not key and isinstance(payload, dict):
-            key = str(payload.get("key") or "").strip()
+        event_id = _safe_int(
+            event.get("eventId") if event.get("eventId") is not None else event.get("event_id"),
+            0,
+        )
+
+        parsed_payload: dict[str, Any] | None = None
+        if isinstance(payload, dict):
+            parsed_payload = payload
+        elif isinstance(payload, str) and payload.strip():
+            stripped = payload.strip()
+            if stripped.startswith("{"):
+                try:
+                    loaded = json.loads(stripped)
+                    if isinstance(loaded, dict):
+                        parsed_payload = loaded
+                except Exception:
+                    parsed_payload = None
+            elif not key:
+                # Bare unkeyed string payload (e.g., "RequestLogin", "RequestLaunchInfo", "GetSafeArea")
+                key = stripped
+
+        if not key and isinstance(parsed_payload, dict):
+            key = str(
+                parsed_payload.get("key")
+                or parsed_payload.get("type")
+                or parsed_payload.get("cmd")
+                or ""
+            ).strip()
+        if not key and isinstance(event.get("data"), dict):
+            ev_data = event["data"]
+            key = str(ev_data.get("key") or ev_data.get("type") or ev_data.get("cmd") or "").strip()
         if not key:
             return False
 
-        built = self.build_game_data_reply(key, payload, event_id=event_id)
+        built = self.build_game_data_reply(
+            key,
+            parsed_payload if parsed_payload is not None else payload,
+            event_id=event_id,
+        )
         if built is None:
             return False
         receiver_key, envelope = built
-        logger.info("Responding to in-band game_data event %s -> %s (eventId=%d)", key, receiver_key, envelope["eventId"])
+        logger.info(
+            "Responding to in-band %s event %s -> %s (eventId=%d)",
+            ev_type or "game_data",
+            key,
+            receiver_key,
+            envelope["eventId"],
+        )
         return sidecar.send_game_data(session_id, receiver_key, envelope)
 
 
@@ -2240,8 +2488,23 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
                     pass
             return
 
-        if ev_type in ("game_data", "gamedata", "game_data_with_key", "") and (
-            event.get("key") or event.get("data_key")
+        if ev_type == "proto_ready":
+            handler = self._game_data_handler
+            if callable(handler) and self.session_id:
+                try:
+                    handler(event, self.sidecar, self.session_id)
+                except Exception as err:
+                    logger.warning("Handling native proto_ready event failed: %s", err)
+            return
+
+        is_game_data = ev_type in ("game_data", "gamedata", "game_data_with_key") or (
+            ev_type == "" and bool(event.get("key") or event.get("data_key"))
+        )
+        if is_game_data and (
+            event.get("key")
+            or event.get("data_key")
+            or event.get("payload") is not None
+            or event.get("data") is not None
         ):
             handler = self._game_data_handler
             if callable(handler) and self.session_id:
