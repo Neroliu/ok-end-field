@@ -32,6 +32,7 @@ from plugins.headless_cloud.native_stream import (
     CGMF_FORMAT_BGR24,
     CGMF_MAGIC_BYTES_BE,
     CGMF_MAGIC_BYTES_LE,
+    DEFAULT_GAME_VERSION,
     DEFAULT_WELINK_SDK_VERSION,
     HypergryphCloudHttpClient,
     NativeCloudSessionManager,
@@ -423,7 +424,14 @@ class _MockHypergryphSession:
         if parsed.path == "/user/oauth2/v2/grant":
             self.grant_counter += 1
             return _FakeHttpResponse(
-                {"status": 0, "data": {"code": f"oauth_code_{self.grant_counter}", "uid": "10086"}}
+                {
+                    "status": 0,
+                    "data": {
+                        "code": f"oauth_code_{self.grant_counter}",
+                        "uid": "10086",
+                        "token": f"app_oauth_tok_{self.grant_counter}",
+                    },
+                }
             )
         if parsed.path == "/u8/user/auth/v2/token_by_channel_token":
             return _FakeHttpResponse({"status": 0, "data": {"token": "u8_token_xyz", "uid": "u8_10086"}})
@@ -1618,6 +1626,142 @@ def test_parse_wallet_to_cloud_quota_live_and_legacy_schemas():
     assert q_legacy["pass_days_left"] == 15
     assert q_legacy["remaining_minutes"] == 240
     assert q_legacy["exhausted"] is False
+
+
+def test_authenticate_passes_grant_oauth_token_to_exchange_and_preserves_hg_token(tmp_path: Path):
+    """Verify authenticate() exchanges grant['token'] while _fresh_oauth_code_for_game() keeps using account hg_token."""
+    _write_test_snapshot(tmp_path, "acc_oauth")
+    fake_sess = _MockHypergryphSession()
+    client = HypergryphCloudHttpClient(account_tag="acc_oauth", sessions_dir=tmp_path, session=fake_sess)
+
+    client.authenticate()
+    # Account cookie token from /account/info/hg/check stays on self.hg_token
+    assert client.hg_token == "hg_token_abc"
+    # App-scoped oauth token from grantSilent is saved on self.oauth_token and sent to /api/v1/user/exchange
+    assert client.oauth_token == "app_oauth_tok_1"
+    exchange_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    assert exchange_call["body"]["hg_token"] == "app_oauth_tok_1"
+    assert exchange_call["body"]["hg_token"] != client.hg_token
+
+    # Subsequent in-band _fresh_oauth_code_for_game() still calls grant_silent with account cookie self.hg_token
+    fresh_code = client._fresh_oauth_code_for_game()
+    assert fresh_code == "oauth_code_2"
+    grant_calls = [c for c in fake_sess.calls if c["path"] == "/user/oauth2/v2/grant"]
+    assert len(grant_calls) == 2
+    assert grant_calls[0]["body"]["token"] == "hg_token_abc"
+    assert grant_calls[1]["body"]["token"] == "hg_token_abc"
+
+    # Fallback: if grant_silent omits data.token, authenticate() falls back cleanly to account hg_token
+    class _NoGrantTokenSess(_MockHypergryphSession):
+        def post(self, url: str, **kw: Any) -> _FakeHttpResponse:
+            if urlsplit(url).path == "/user/oauth2/v2/grant":
+                self.grant_counter += 1
+                self.calls.append({"method": "POST", "url": url, "path": "/user/oauth2/v2/grant", "body": kw.get("json")})
+                return _FakeHttpResponse({"status": 0, "data": {"code": f"oauth_code_{self.grant_counter}", "uid": "10086"}})
+            return super().post(url, **kw)
+
+    fallback_sess = _NoGrantTokenSess()
+    client_fb = HypergryphCloudHttpClient(account_tag="acc_oauth", sessions_dir=tmp_path, session=fallback_sess)
+    client_fb.authenticate()
+    fb_exchange = [c for c in fallback_sess.calls if c["path"] == "/api/v1/user/exchange"][-1]
+    assert fb_exchange["body"]["hg_token"] == "hg_token_abc"
+
+
+def test_get_node_list_parses_utf8_lines_dedups_and_dispatch_prefers_recommended(tmp_path: Path):
+    """Verify live Welink ping UTF-8 {"lines": [...]} parsing, dedup, default delay=30, recommended sort, and v1.0."""
+    assert DEFAULT_GAME_VERSION == "v1.0"
+    _write_test_snapshot(tmp_path, "acc_nodes")
+
+    ping_payload = {
+        "lines": [
+            {"nodeId": "2001010", "nodeName": "华北", "ip": "1.1.1.1"},
+            {"nodeId": "2001010", "nodeName": "华北重复", "delay": 99},
+            {"nodeId": "2002020", "nodeName": "华东", "delay": 18},
+            {"nodeId": "2003030", "nodeName": "华南", "delay": 0},
+        ]
+    }
+    raw_utf8_bytes = json.dumps(ping_payload, ensure_ascii=False).encode("utf-8")
+
+    class _IsoMisdetectedPingResponse:
+        """Simulates requests.Response on .html where .content is UTF-8 but .json() would mis-decode as latin1."""
+
+        status_code = 200
+        content = raw_utf8_bytes
+
+        def json(self) -> Any:
+            return json.loads(self.content.decode("latin1"))
+
+    class _NodesMockSession(_MockHypergryphSession):
+        def get(self, url: str, **kw: Any) -> Any:
+            parsed = urlsplit(url)
+            if parsed.path.startswith("/ping/") and parsed.path.endswith(".html"):
+                self.calls.append({"method": "GET", "url": url, "path": parsed.path})
+                return _IsoMisdetectedPingResponse()
+            return super().get(url, **kw)
+
+        def request(self, method: str, url: str, **kw: Any) -> _FakeHttpResponse:
+            parsed = urlsplit(url)
+            if parsed.path == "/api/v1/game/node_list":
+                data = kw.get("data")
+                body_text = data.decode("utf-8") if isinstance(data, (bytes, bytearray)) else (data or "")
+                body_json = json.loads(body_text) if body_text else None
+                self.calls.append({"method": method, "url": url, "path": parsed.path, "body": body_json})
+                return _FakeHttpResponse(
+                    {
+                        "code": 0,
+                        "data": {
+                            "node_list": [
+                                {
+                                    "node_id": "2002020",
+                                    "node_name": "华东",
+                                    "delay": 10,
+                                    "normal_wait_time": 0,
+                                    "recommended": False,
+                                },
+                                {
+                                    "node_id": "2001010",
+                                    "node_name": "华北",
+                                    "delay": 35,
+                                    "normal_wait_time": 20,
+                                    "recommended": True,
+                                },
+                                {
+                                    "node_id": "2003030",
+                                    "node_name": "华南",
+                                    "delay": 25,
+                                    "normal_wait_time": 5,
+                                    "recommended": True,
+                                },
+                            ]
+                        },
+                    }
+                )
+            return super().request(method, url, **kw)
+
+    fake_sess = _NodesMockSession()
+    fake_sess.poll_queue_count = 0
+    client = HypergryphCloudHttpClient(account_tag="acc_nodes", sessions_dir=tmp_path, session=fake_sess)
+    client.authenticate()
+
+    nodes = client.get_node_list()
+    assert len(nodes) == 3
+
+    # Verify ping payload was decoded as UTF-8, parsed from "lines", deduplicated preserving first, and delay defaulted to 30
+    node_list_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/game/node_list"][-1]
+    sent_candidates = node_list_call["body"]["node_list"]
+    assert sent_candidates == [
+        {"node_id": "2001010", "node_name": "华北", "delay": 30},
+        {"node_id": "2002020", "node_name": "华东", "delay": 18},
+        {"node_id": "2003030", "node_name": "华南", "delay": 30},
+    ]
+
+    # Verify dispatch_and_wait() prefers recommended=True (and among recommended, lower normal_wait_time) and version="v1.0"
+    client.dispatch_and_wait(timeout=10.0, poll_interval=0.01)
+    disp_call = [c for c in fake_sess.calls if c["path"] == "/api/v1/session/dispatch"][-1]
+    assert disp_call["body"]["node"] == "2003030"
+    assert disp_call["body"]["default_node_id"] == "2003030"
+    assert disp_call["body"]["version"] == "v1.0"
+
 
 
 

@@ -73,7 +73,7 @@ DEFAULT_SERVER_APP_CODE = "be6ybz1j0UpYIS8V"
 DEFAULT_HG_APP_CODE = "dd7b852d5f1dd9da"
 DEFAULT_U8_APP_CODE = "4df8f5a7c2ad711b497a"
 DEFAULT_CLIENT_APP_VERSION = "1.7.0"
-DEFAULT_GAME_VERSION = "1.0.0"
+DEFAULT_GAME_VERSION = "v1.0"
 
 # Hypergryph Account Web SDK (hg-account-web-sdk@3.6.4) device & U8 auth constants
 DEFAULT_AS_DEVICE_MODEL = "Chrome"
@@ -1334,6 +1334,7 @@ class HypergryphCloudHttpClient:
         self.hg_id: str = ""
         self.hg_uid: str = ""
         self.oauth_code: str = ""
+        self.oauth_token: str = ""
         self.u8_token: str = ""
         self.u8_uid: str = ""
         self.login_session_id: str = ""
@@ -1708,6 +1709,8 @@ class HypergryphCloudHttpClient:
         if not code:
             raise CloudLoginRequiredError("Hypergryph grantSilent 未返回 oauth2 code")
         self.oauth_code = code
+        if data.get("token"):
+            self.oauth_token = str(data.get("token") or "").strip()
         if uid:
             self.hg_uid = uid
         return {"code": code, "uid": uid, "token": new_token}
@@ -1761,7 +1764,7 @@ class HypergryphCloudHttpClient:
         static_properties: dict[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Call ``POST /api/v1/user/exchange`` with ephemeral P-256 ``epk_jwk`` & decrypt ``vlink_tenant_data`` JWE."""
-        h_tok = str(hg_token or self.hg_token or "").strip()
+        h_tok = str(hg_token or self.oauth_token or self.hg_token or "").strip()
         u_tok = str(u8_token or self.u8_token or "").strip()
         if not h_tok or not u_tok:
             raise CloudLoginRequiredError("缺少 hg_token 或 u8_token，无法执行 /api/v1/user/exchange")
@@ -1832,8 +1835,9 @@ class HypergryphCloudHttpClient:
         hg_tok = self.check_account_cookie()
         self.get_account_basic_info(hg_tok)
         grant = self.grant_silent(hg_tok)
+        self.oauth_token = grant.get("token") or ""
         u8 = self.token_by_oauth2_code(grant["code"])
-        return self.exchange_cloud_session(hg_tok, u8["token"])
+        return self.exchange_cloud_session(grant.get("token") or hg_tok, u8["token"])
 
     # ── Wallet / Quota, Node List, Dispatch, Poll, Cancel ──
 
@@ -1856,21 +1860,32 @@ class HypergryphCloudHttpClient:
                     timeout=5.0,
                 )
                 if ping_resp.status_code == 200:
-                    ping_data = ping_resp.json()
-                    raw_nodes = ping_data.get("data") if isinstance(ping_data, dict) else ping_data
+                    raw_content = getattr(ping_resp, "content", None)
+                    if isinstance(raw_content, (bytes, bytearray)) and raw_content:
+                        ping_data = json.loads(raw_content.decode("utf-8", errors="replace"))
+                    else:
+                        ping_data = ping_resp.json()
+                    raw_nodes = (
+                        ping_data.get("lines") or ping_data.get("data")
+                        if isinstance(ping_data, dict)
+                        else ping_data
+                    )
                     if isinstance(raw_nodes, list):
+                        seen_node_ids: set[str] = set()
                         for item in raw_nodes:
                             if not isinstance(item, dict):
                                 continue
                             nid = str(item.get("nodeId") or item.get("node_id") or item.get("id") or "").strip()
-                            if nid:
-                                candidates.append(
-                                    {
-                                        "node_id": nid,
-                                        "node_name": str(item.get("nodeName") or item.get("node_name") or nid),
-                                        "delay": int(item.get("delay") or 50),
-                                    }
-                                )
+                            if not nid or nid in seen_node_ids:
+                                continue
+                            seen_node_ids.add(nid)
+                            candidates.append(
+                                {
+                                    "node_id": nid,
+                                    "node_name": str(item.get("nodeName") or item.get("node_name") or nid),
+                                    "delay": int(item.get("delay") or 30),
+                                }
+                            )
             except Exception as err:
                 logger.debug("Optional Welink ping node list fetch skipped: %s", err)
 
@@ -1975,6 +1990,7 @@ class HypergryphCloudHttpClient:
                 best = sorted(
                     nodes,
                     key=lambda n: (
+                        not bool(n.get("recommended")),
                         int(n.get("normal_wait_time") or 0),
                         int(n.get("delay") or 9999),
                     ),
