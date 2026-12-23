@@ -1763,5 +1763,23 @@ def test_get_node_list_parses_utf8_lines_dedups_and_dispatch_prefers_recommended
     assert disp_call["body"]["version"] == "v1.0"
 
 
+def test_hypergryph_resolve_native_bitrate_env_and_clamping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    _write_test_snapshot(tmp_path, "acc_br")
+    client = HypergryphCloudHttpClient(account_tag="acc_br", sessions_dir=tmp_path, session=_MockHypergryphSession())
+    monkeypatch.delenv("OKEF_NATIVE_BITRATE", raising=False)
+    assert client._resolve_native_bitrate() == 6000
+    assert client._resolve_native_bitrate(9000) == 9000
+    monkeypatch.setenv("OKEF_NATIVE_BITRATE", "8000")
+    assert client._resolve_native_bitrate() == 8000
+    assert client._resolve_native_bitrate(5000) == 5000
+    monkeypatch.setenv("OKEF_NATIVE_BITRATE", "100")
+    assert client._resolve_native_bitrate() == 6000
+    monkeypatch.setenv("OKEF_NATIVE_BITRATE", "80000")
+    assert client._resolve_native_bitrate() == 6000
+    monkeypatch.setenv("OKEF_NATIVE_BITRATE", "invalid")
+    assert client._resolve_native_bitrate() == 6000
+
+
+
 
 

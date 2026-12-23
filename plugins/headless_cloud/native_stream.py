@@ -1900,6 +1900,19 @@ class HypergryphCloudHttpClient:
         w, h = self.resolution
         return f"-cloud_platform=7 -cloud_display_resolution={w}x{h} -cloud_safe_area=0x0x0x0 -cloud_is_web=true"
 
+    def _resolve_native_bitrate(self, bit_rate: int | None = None) -> int:
+        if bit_rate is not None:
+            return int(bit_rate)
+        raw = str(os.environ.get("OKEF_NATIVE_BITRATE", "") or "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if 1000 <= val <= 30000:
+                    return val
+            except ValueError:
+                pass
+        return 6000
+
     def dispatch_session(
         self,
         *,
@@ -1907,12 +1920,13 @@ class HypergryphCloudHttpClient:
         default_node_id: str = "",
         pay_type: int = 1,
         fps: int = 60,
-        bit_rate: int = 6000,
+        bit_rate: int | None = None,
         codec_type: int = 18,
         biz_data: str = "",
     ) -> dict[str, Any]:
         """Call ``POST /api/v1/session/dispatch`` (non-raising for retryable codes like 21002)."""
         w, h = self.resolution
+        effective_bitrate = self._resolve_native_bitrate(bit_rate)
         if not biz_data:
             biz_data = json.dumps(
                 {
@@ -1932,7 +1946,7 @@ class HypergryphCloudHttpClient:
             "default_node_id": str(default_node_id or node_id or ""),
             "gameId": str(self.tenant_info.get("game_id") or ""),
             "resolution": f"{w}x{h}",
-            "bit_rate": int(bit_rate),
+            "bit_rate": effective_bitrate,
             "fps": int(fps),
             "codec_type": int(codec_type),
             "cmd_line": self._build_cmd_line(),
