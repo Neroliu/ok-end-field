@@ -46,6 +46,18 @@ except ImportError:
                         return self.capture.run_in_loop(action_coro)
                     return None
 
+                def should_capture(self) -> bool:
+                    return True
+
+                def on_run(self) -> None:
+                    pass
+
+                def on_destroy(self) -> None:
+                    pass
+
+                def back(self) -> None:
+                    self.send_key("esc")
+
 
 class EfBrowserInteraction(_OkBrowserInteraction):
     """Bridges ok-script BrowserInteraction and ok-end-field EfInteraction call contracts."""

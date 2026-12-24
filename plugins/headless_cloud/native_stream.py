@@ -3020,8 +3020,31 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
 
 # ── NativeStreamInteraction (Drop-in replacement for EfBrowserInteraction) ──
 
+try:
+    from ok.device.interaction_methods.base import BaseInteraction as _OkBaseInteraction
+except ImportError:
 
-class NativeStreamInteraction:
+    class _OkBaseInteraction:  # type: ignore[no-redef]
+        KEY_LOG_INTERVAL = 1.0
+
+        def __init__(self, capture: Any):
+            self.capture = capture
+            self._last_key_log_times: dict[str, float] = {}
+
+        def should_capture(self) -> bool:
+            return True
+
+        def on_run(self) -> None:
+            pass
+
+        def on_destroy(self) -> None:
+            pass
+
+        def back(self) -> None:
+            self.send_key("esc")
+
+
+class NativeStreamInteraction(_OkBaseInteraction):
     """EfBrowserInteraction-compatible input controller sending direct sidecar commands."""
 
     key_down_rejections = 0
@@ -3062,13 +3085,55 @@ class NativeStreamInteraction:
         "f12": "F12",
     }
 
-    def __init__(self, capture: NativeStreamCaptureMethod):
+    def __init__(self, capture: Any):
+        super().__init__(capture)
         self.capture = capture
         self.cursor_position = None
         self.activated = True
         self.key_map = dict(self._KEY_ALIASES)
         self._pressed_keys: dict[str, int] = {}
         self._mouse_button_down = False
+
+    def should_capture(self) -> bool:
+        return True
+
+    def on_run(self) -> None:
+        self.activated = True
+
+    def on_destroy(self) -> None:
+        for key in list(self._pressed_keys.keys()):
+            try:
+                self.send_key_up(key)
+            except Exception:
+                pass
+        self._pressed_keys.clear()
+        if self._mouse_button_down:
+            try:
+                self.mouse_up()
+            except Exception:
+                pass
+            self._mouse_button_down = False
+
+    def back(self) -> None:
+        self.send_key("esc")
+
+    def swipe(
+        self,
+        from_x: int,
+        from_y: int,
+        to_x: int,
+        to_y: int,
+        duration: float,
+        settle_time: float = 0,
+    ) -> None:
+        self.smooth_drag((int(from_x), int(from_y)), (int(to_x), int(to_y)), duration=max(0.05, float(duration or 0.12)))
+        if settle_time and settle_time > 0:
+            time.sleep(float(settle_time))
+
+    def input_text(self, text: str) -> None:
+        for ch in str(text or ""):
+            if ch:
+                self.send_key(ch)
 
     def activate(self, hwnd: Any = None) -> None:
         self.activated = True

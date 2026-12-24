@@ -1780,6 +1780,43 @@ def test_hypergryph_resolve_native_bitrate_env_and_clamping(tmp_path: Path, monk
     assert client._resolve_native_bitrate() == 6000
 
 
+def test_native_stream_interaction_lifecycle_hooks_and_key_cleanup():
+    sent: list[dict[str, Any]] = []
+    drags: list[tuple] = []
+
+    class _FakeCapture:
+        width = 1920
+        height = 1080
+
+        def send_input(self, payload: dict[str, Any]) -> bool:
+            sent.append(payload)
+            return True
+
+        def remote_drag(self, x1: int, y1: int, x2: int, y2: int, **kw: Any) -> bool:
+            drags.append((x1, y1, x2, y2, kw))
+            return True
+
+    inter = NativeStreamInteraction(_FakeCapture())
+    assert inter.should_capture() is True
+    inter.on_run()
+    assert inter.activated is True
+
+    inter.send_key_down("w")
+    inter.mouse_down(100, 200)
+    inter.back()
+    inter.swipe(10, 20, 300, 400, duration=0.1)
+    assert len(drags) == 1
+    assert any(p.get("op") == "key_press" and p.get("key") == "Escape" for p in sent)
+
+    sent.clear()
+    inter.on_destroy()
+    assert any(p.get("op") == "key_up" and p.get("key") == "w" for p in sent)
+    assert any(p.get("op") == "mouse_up" for p in sent)
+    assert inter._pressed_keys == {}
+    assert inter._mouse_button_down is False
+
+
+
 
 
 
