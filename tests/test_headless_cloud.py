@@ -5343,6 +5343,217 @@ def test_p2_liaison_strafe_search_timeout_bump_hook_and_uninstall():
         SearchMixin.strafe_search = orig_fn  # type: ignore[method-assign]
 
 
+def _make_synthetic_hovered_reward_modal_frame(width: int = 1920, height: int = 1080):
+    """Build a synthetic 1080p frame matching the dark-backdrop + hovered bottom checkmark layout."""
+    import numpy as np
+
+    frame = np.full((height, width, 3), (28, 28, 28), dtype=np.uint8)
+    # Hovered gray circle + bright white checkmark around (960, 947)
+    cy, cx = int(height * 0.8768), int(width * 0.5005)
+    frame[cy - 22 : cy + 22, cx - 22 : cx + 22] = (145, 145, 145)
+    frame[cy - 8 : cy + 8, cx - 10 : cx + 10] = (250, 250, 250)
+    return frame
+
+
+def test_p0_reward_modal_pixel_prefilter():
+    """Verify fast pixel pre-filter accepts hovered reward modal and rejects busy/blank frames."""
+    import numpy as np
+    from plugins.headless_cloud.hooks import _frame_looks_like_reward_modal
+
+    modal_frame = _make_synthetic_hovered_reward_modal_frame()
+    assert _frame_looks_like_reward_modal(modal_frame) is True
+
+    # Pure dark loading screen without checkmark -> False
+    blank_dark = np.full((1080, 1920, 3), (25, 25, 25), dtype=np.uint8)
+    assert _frame_looks_like_reward_modal(blank_dark) is False
+
+    # Bright / high-variance gameplay or shop backdrop -> False
+    rng = np.random.default_rng(42)
+    noisy_scene = rng.integers(0, 255, size=(1080, 1920, 3), dtype=np.uint8)
+    assert _frame_looks_like_reward_modal(noisy_scene) is False
+
+
+def test_p0_wait_pop_up_parks_cursor_retries_and_handles_hovered_modal():
+    """Verify Hook #13 parks cursor off reward_ok, retries swallowed clicks, and catches hovered modals."""
+    from ok.feature.Box import Box
+    from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+
+    orig_fn = GameFlowMixin.wait_pop_up
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    assert installed.get("reward_popup_dismiss_guard") is True
+
+    try:
+        modal_frame = _make_synthetic_hovered_reward_modal_frame()
+        world_frame = modal_frame.copy()
+        world_frame[:, :] = 120
+
+        class _FakePopupTask(GameFlowMixin):
+            def __init__(self, *, dismiss_on_click: int, start_hovered: bool = False):
+                self.width = 1920
+                self.height = 1080
+                self.dismiss_on_click = dismiss_on_click
+                self.start_hovered = start_hovered
+                self.clicks: list[Any] = []
+                self.moves: list[tuple[float, float]] = []
+                self.sleeps: list[float] = []
+                self.clock = 0.0
+                self.frame = modal_frame
+                self.box = type("B", (), {"bottom": Box(0, 540, 1920, 540)})()
+                self.lang = type("L", (), {"game_flow_mixin": type("G", (), {"k_8b2ca27a": "点击空白处继续"})()})()
+
+            def active_time(self):
+                return self.clock
+
+            def sleep(self, sec):
+                self.sleeps.append(float(sec))
+                self.clock += float(sec)
+
+            def next_frame(self):
+                if len(self.clicks) >= self.dismiss_on_click:
+                    self.frame = world_frame
+                return self.frame
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def find_one(self, feature=None, **kwargs):
+                if self.start_hovered or len(self.clicks) >= self.dismiss_on_click:
+                    return None
+                return Box(945, 930, 31, 34, name="reward_ok")
+
+            def ocr(self, box=None, match=None, **kwargs):
+                if len(self.clicks) >= self.dismiss_on_click:
+                    return []
+                return [Box(860, 130, 200, 40, name="获得奖励")]
+
+            def wait_ocr(self, **kwargs):
+                return []
+
+            def click(self, target, after_sleep=0, **kwargs):
+                self.clicks.append(("box", getattr(target, "name", target)))
+
+            def click_relative(self, x, y, after_sleep=0, **kwargs):
+                self.clicks.append(("rel", round(x, 4), round(y, 4)))
+
+            def move_relative(self, x, y):
+                self.moves.append((round(x, 4), round(y, 4)))
+
+        # 1) Normal reward_ok swallowed on 1st click (fade-in), closes on 2nd click
+        t1 = _FakePopupTask(dismiss_on_click=2, start_hovered=False)
+        assert t1.wait_pop_up(time_out=10, after_sleep=0) is True
+        assert len(t1.clicks) == 2
+        assert t1.moves == [(0.02, 0.5), (0.02, 0.5)]
+
+        # 2) Already-hovered reward modal (fL.reward_ok misses, OCR confirms "获得奖励") -> closes on 1st click
+        t2 = _FakePopupTask(dismiss_on_click=1, start_hovered=True)
+        assert t2.wait_pop_up(time_out=10, after_sleep=1.0) is True
+        assert t2.clicks == [("rel", 0.5005, 0.8768)]
+        assert t2.moves == [(0.02, 0.5)]
+        # Total sleep should respect caller's after_sleep=1.0 without over-sleeping
+        assert abs(sum(t2.sleeps) - 1.0) < 1e-6
+    finally:
+        uninstall_hooks()
+
+    assert GameFlowMixin.wait_pop_up is orig_fn
+
+
+def test_p0_is_main_hovered_reward_modal_recovery_and_no_double_click():
+    """Verify Hook #14 recovers from hovered '获得奖励' modals in is_main() without double-clicking."""
+    import plugins.headless_cloud.hooks as hooks_mod
+    from ok.feature.Box import Box
+    from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+
+    orig_fn = GameFlowMixin.is_main
+    fake_clock = {"t": 100.0}
+    orig_monotonic = hooks_mod.time.monotonic
+
+    def _spy_orig_is_main(self_task, esc=False):
+        return bool(getattr(self_task, "_in_world_flag", False))
+
+    GameFlowMixin.is_main = _spy_orig_is_main  # type: ignore[method-assign]
+    hooks_mod.time.monotonic = lambda: fake_clock["t"]  # type: ignore[assignment]
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    try:
+        installed = install_hooks(capture_getter=lambda: fake_cap)
+        assert installed.get("is_main_hovered_reward_modal_guard") is True
+
+        modal_frame = _make_synthetic_hovered_reward_modal_frame()
+        normal_frame = modal_frame.copy()
+        normal_frame[:, :] = 120
+
+        class _FakeMainTask(GameFlowMixin):
+            def __init__(self):
+                self.width = 1920
+                self.height = 1080
+                self.once_sleep_time = 2.0
+                self._next_main_recovery_time = 0.0
+                self._in_world_flag = False
+                self.frame = modal_frame
+                self.clicks: list[tuple[float, float]] = []
+                self.moves: list[tuple[float, float]] = []
+                self.ocr_calls = 0
+
+            def active_time(self):
+                return fake_clock["t"]
+
+            def sleep(self, sec):
+                fake_clock["t"] += float(sec)
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def ocr(self, box=None, match=None, **kwargs):
+                self.ocr_calls += 1
+                return [Box(860, 130, 200, 40, name="获得奖励")]
+
+            def click_relative(self, x, y, after_sleep=0, **kwargs):
+                self.clicks.append((round(x, 4), round(y, 4)))
+                self.frame = normal_frame
+
+            def move_relative(self, x, y):
+                self.moves.append((round(x, 4), round(y, 4)))
+
+        # Case 1: Persistent hovered modal -> Frame 1 parks cursor only (no double-click);
+        # after >=0.8s persistence, OCR confirms & clicks checkmark + parks cursor away.
+        task = _FakeMainTask()
+        assert task.is_main(esc=True) is False
+        assert task.clicks == []
+        assert task.moves == [(0.02, 0.5)]
+        assert task.ocr_calls == 0
+
+        fake_clock["t"] += 0.9
+        assert task.is_main(esc=True) is False
+        assert task.clicks == [(0.5005, 0.8768)]
+        assert task.moves == [(0.02, 0.5), (0.02, 0.5)]
+        assert task.ocr_calls == 1
+        assert task._next_main_recovery_time > 100.9
+
+        # Case 2: Transient popup that disappears right after Frame 1 -> NEVER double-clicked!
+        task2 = _FakeMainTask()
+        assert task2.is_main(esc=True) is False
+        assert task2.clicks == []
+        task2.frame = normal_frame
+        fake_clock["t"] += 1.0
+        assert task2.is_main(esc=True) is False
+        assert task2.clicks == []
+        assert task2.ocr_calls == 0
+
+        # Case 3: esc=False observe phase -> never clicks or runs OCR
+        task3 = _FakeMainTask()
+        assert task3.is_main(esc=False) is False
+        fake_clock["t"] += 2.0
+        assert task3.is_main(esc=False) is False
+        assert task3.clicks == []
+        assert task3.ocr_calls == 0
+    finally:
+        hooks_mod.time.monotonic = orig_monotonic  # type: ignore[assignment]
+        uninstall_hooks()
+        assert GameFlowMixin.is_main is _spy_orig_is_main
+        GameFlowMixin.is_main = orig_fn  # type: ignore[method-assign]
+
+
+
 
 
 

@@ -32,6 +32,87 @@ TINY_CHROMA_FALLBACK_MIN_GRAY_THRESHOLD = 0.81
 TINY_CHROMA_FALLBACK_MAX_ORIG_THRESHOLD = 0.85
 TINY_CHROMA_FALLBACK_MAX_LAB_AB_DIFF = 18.0
 
+# Reward modal ("获得奖励" / "分解获得") dismissal & hover-inversion guard constants.
+# When the mouse cursor stays parked at reward_ok (~(961, 947) on 1080p), the checkmark
+# button switches to its inverted hover state (dark-gray double-ring circle + white check),
+# dropping fL.reward_ok NCC from >0.85 to ~0.31 and trapping is_main() in a 90s ESC loop.
+_REWARD_MODAL_TITLE_RE = re.compile(r"(获得奖励|分解获得|获得物品|Reward)", re.IGNORECASE)
+_REWARD_OK_CENTER_REL = (0.5005, 0.8768)
+_REWARD_CURSOR_PARK_REL = (0.02, 0.50)
+_REWARD_MODAL_PRE_CLICK_SETTLE_SEC = 0.15
+_REWARD_MODAL_DISMISS_SETTLE_SEC = 0.38
+_REWARD_MODAL_IS_MAIN_PERSIST_SEC = 0.80
+_REWARD_MODAL_IS_MAIN_CLICK_COOLDOWN_SEC = 1.50
+_REWARD_MODAL_MAX_DISMISS_ATTEMPTS = 3
+
+
+def _frame_looks_like_reward_modal(frame: Any) -> bool:
+    """Fast (<0.5ms) pixel pre-filter for the dark-backdrop bottom-center reward modal.
+
+    Matches both normal (unhovered) and inverted (hovered) checkmark buttons while
+    rejecting normal gameplay, maps, menus, and shop pages.
+    """
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return False
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    if h < 100 or w < 100 or int(frame.shape[2]) < 3:
+        return False
+    try:
+        import numpy as np
+
+        y1, y2 = int(0.84 * h), int(0.91 * h)
+        bg_l = frame[y1:y2, int(0.35 * w) : int(0.44 * w), :3]
+        bg_r = frame[y1:y2, int(0.56 * w) : int(0.65 * w), :3]
+        if bg_l.size == 0 or bg_r.size == 0:
+            return False
+        bg_mean = 0.5 * (float(bg_l.mean()) + float(bg_r.mean()))
+        bg_std = 0.5 * (float(bg_l.std()) + float(bg_r.std()))
+        if bg_mean > 55.0 or bg_std > 12.0:
+            return False
+
+        inner = frame[int(0.860 * h) : int(0.895 * h), int(0.490 * w) : int(0.510 * w), :3]
+        if inner.size == 0:
+            return False
+        inner_luma = (
+            0.114 * inner[:, :, 0].astype(np.float32)
+            + 0.587 * inner[:, :, 1].astype(np.float32)
+            + 0.299 * inner[:, :, 2].astype(np.float32)
+        )
+        white_ratio = float((inner_luma >= 210.0).mean())
+        return white_ratio >= 0.04
+    except Exception:
+        return False
+
+
+def _detect_hovered_reward_modal_title(task: Any) -> bool:
+    """Confirm a reward modal via top-center title OCR after the fast pixel pre-filter passes."""
+    frame = getattr(task, "frame", None)
+    if not _frame_looks_like_reward_modal(frame):
+        return False
+    try:
+        title_box = task.box_of_screen(0.40, 0.08, 0.60, 0.19)
+        matches = task.ocr(box=title_box, match=_REWARD_MODAL_TITLE_RE)
+        return bool(matches)
+    except Exception as exc:
+        logger.debug("Reward modal title OCR check failed: %s", exc)
+        return False
+
+
+def _park_cursor_away(task: Any) -> None:
+    """Move cursor off the bottom-center reward_ok button so it cannot stay in inverted hover state."""
+    try:
+        move_rel = getattr(task, "move_relative", None)
+        if callable(move_rel):
+            move_rel(*_REWARD_CURSOR_PARK_REL)
+            return
+        move_fn = getattr(task, "move", None)
+        if callable(move_fn):
+            w = int(getattr(task, "width", 1920) or 1920)
+            h = int(getattr(task, "height", 1080) or 1080)
+            move_fn(int(w * _REWARD_CURSOR_PARK_REL[0]), int(h * _REWARD_CURSOR_PARK_REL[1]))
+    except Exception as exc:
+        logger.debug("Parking cursor away from reward_ok failed: %s", exc)
+
 
 def _mark_hook(replacement: Any, original: Any) -> Any:
     """Tag a hook wrapper with its true underlying original for safe re-patching & restoration."""
@@ -1133,6 +1214,165 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping SearchMixin.strafe_search liaison timeout hook: %s", e)
         installed["liaison_strafe_timeout_bump"] = False
+
+    # 13. P0: GameFlowMixin.wait_pop_up cloud-latency & hover-inversion guard.
+    #     Upstream clicks reward_ok with after_sleep=0, leaves the mouse parked at (961, 947)
+    #     (turning any subsequent/unclosed reward_ok button into its inverted hover state),
+    #     and returns immediately before the cloud stream reflects popup dismissal — causing
+    #     stale-frame double-clicks (DeliverySendTask), swallowed fade-in clicks (FarmRelatedTask),
+    #     and premature ESC exits (CreditShopTask).
+    try:
+        from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+        from src.data.FeatureList import FeatureList as _fL
+
+        orig_wait_pop_up = _get_original(GameFlowMixin, "wait_pop_up")
+
+        def _guarded_wait_pop_up(self_task: Any, time_out: float = 15, after_sleep: float = 0) -> bool:
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return bool(orig_wait_pop_up(self_task, time_out=time_out, after_sleep=after_sleep))
+
+            count = 0
+            start_time = self_task.active_time()
+            while True:
+                elapsed = self_task.active_time() - start_time
+                if elapsed > time_out or count >= 30:
+                    return False
+
+                result = self_task.find_one(feature=_fL.reward_ok, box=self_task.box.bottom, threshold=0.8)
+                used_hovered_fallback = False
+                is_reward_ok = bool(result)
+                if not result and _detect_hovered_reward_modal_title(self_task):
+                    used_hovered_fallback = True
+                    is_reward_ok = True
+                if not result and not used_hovered_fallback:
+                    remaining = max(0.1, time_out - (self_task.active_time() - start_time))
+                    result = self_task.wait_ocr(
+                        match=self_task.lang.game_flow_mixin.k_8b2ca27a,
+                        time_out=min(1, remaining),
+                        box=self_task.box.bottom,
+                    )
+
+                if result or used_hovered_fallback:
+                    if self_task.active_time() - start_time > time_out:
+                        return False
+                    if is_reward_ok and not used_hovered_fallback:
+                        remaining = time_out - (self_task.active_time() - start_time)
+                        if remaining > _REWARD_MODAL_PRE_CLICK_SETTLE_SEC + 0.1:
+                            self_task.sleep(_REWARD_MODAL_PRE_CLICK_SETTLE_SEC)
+
+                    target = result
+                    hovered_target = used_hovered_fallback
+                    for attempt in range(_REWARD_MODAL_MAX_DISMISS_ATTEMPTS):
+                        if hovered_target or target is None:
+                            self_task.click_relative(*_REWARD_OK_CENTER_REL, after_sleep=0)
+                        else:
+                            self_task.click(target, after_sleep=0)
+                        _park_cursor_away(self_task)
+                        self_task.sleep(_REWARD_MODAL_DISMISS_SETTLE_SEC)
+                        try:
+                            self_task.next_frame()
+                        except Exception:
+                            pass
+
+                        if not is_reward_ok:
+                            break
+                        still_ok = self_task.find_one(
+                            feature=_fL.reward_ok,
+                            box=self_task.box.bottom,
+                            threshold=0.8,
+                        )
+                        if still_ok:
+                            target = still_ok
+                            hovered_target = False
+                        elif _detect_hovered_reward_modal_title(self_task):
+                            target = None
+                            hovered_target = True
+                        else:
+                            break
+                        if attempt + 1 < _REWARD_MODAL_MAX_DISMISS_ATTEMPTS:
+                            logger.info(
+                                "Headless wait_pop_up: reward modal still visible after click (retry %d/%d).",
+                                attempt + 1,
+                                _REWARD_MODAL_MAX_DISMISS_ATTEMPTS - 1,
+                            )
+
+                    extra_sleep = float(after_sleep or 0) - _REWARD_MODAL_DISMISS_SETTLE_SEC
+                    if extra_sleep > 0:
+                        self_task.sleep(extra_sleep)
+                    return True
+
+                count += 1
+
+        _patch(GameFlowMixin, "wait_pop_up", _guarded_wait_pop_up)
+        installed["reward_popup_dismiss_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping GameFlowMixin.wait_pop_up dismiss guard hook: %s", e)
+        installed["reward_popup_dismiss_guard"] = False
+
+    # 14. P0: GameFlowMixin.is_main hovered reward-modal recovery guard.
+    #     If a reward modal ("获得奖励" / "分解获得") is left open with the cursor hovering over
+    #     reward_ok (inverting its template colors so fL.reward_ok NCC drops to ~0.31), upstream
+    #     is_main() cannot recognize it and loops ESC for 90s until ensure_main() raises.
+    #     Phase 1 (first sight): park cursor away immediately (un-hovers without double-clicking).
+    #     Phase 2 (persists >= 0.8s + top-center OCR confirms reward title): click checkmark,
+    #     park cursor away, settle, and advance _next_main_recovery_time.
+    try:
+        from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+
+        orig_is_main = _get_original(GameFlowMixin, "is_main")
+
+        def _reward_modal_safe_is_main(self_task: Any, esc: bool = False) -> Any:
+            res = orig_is_main(self_task, esc=esc)
+            if res or not esc:
+                if res:
+                    setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+                return res
+
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+
+            frame = getattr(self_task, "frame", None)
+            if not _frame_looks_like_reward_modal(frame):
+                setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+                return res
+
+            now = time.monotonic()
+            first_seen = float(getattr(self_task, "_headless_reward_modal_first_seen", 0.0) or 0.0)
+            last_click = float(getattr(self_task, "_headless_reward_modal_last_click", 0.0) or 0.0)
+            if first_seen <= 0.0:
+                setattr(self_task, "_headless_reward_modal_first_seen", now)
+                _park_cursor_away(self_task)
+                return res
+
+            if (
+                (now - first_seen) >= _REWARD_MODAL_IS_MAIN_PERSIST_SEC
+                and (now - last_click) >= _REWARD_MODAL_IS_MAIN_CLICK_COOLDOWN_SEC
+                and _detect_hovered_reward_modal_title(self_task)
+            ):
+                logger.info(
+                    "Headless is_main fallback: detected persistent/hovered reward modal, "
+                    "clicking confirm and parking cursor away."
+                )
+                self_task.click_relative(*_REWARD_OK_CENTER_REL, after_sleep=0)
+                _park_cursor_away(self_task)
+                self_task.sleep(_REWARD_MODAL_DISMISS_SETTLE_SEC)
+                setattr(self_task, "_headless_reward_modal_last_click", time.monotonic())
+                setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+                try:
+                    once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
+                    self_task._next_main_recovery_time = self_task.active_time() + once_sleep
+                except Exception:
+                    pass
+
+            return res
+
+        _patch(GameFlowMixin, "is_main", _reward_modal_safe_is_main)
+        installed["is_main_hovered_reward_modal_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping GameFlowMixin.is_main hovered reward modal guard hook: %s", e)
+        installed["is_main_hovered_reward_modal_guard"] = False
 
     _ACTIVE = True
     return installed
