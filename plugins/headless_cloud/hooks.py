@@ -40,10 +40,54 @@ _REWARD_MODAL_TITLE_RE = re.compile(r"(获得奖励|分解获得|获得物品|Re
 _REWARD_OK_CENTER_REL = (0.5005, 0.8768)
 _REWARD_CURSOR_PARK_REL = (0.02, 0.50)
 _REWARD_MODAL_PRE_CLICK_SETTLE_SEC = 0.15
+_REWARD_MODAL_CLICK_RELEASE_SEC = 0.12
 _REWARD_MODAL_DISMISS_SETTLE_SEC = 0.38
 _REWARD_MODAL_IS_MAIN_PERSIST_SEC = 0.80
 _REWARD_MODAL_IS_MAIN_CLICK_COOLDOWN_SEC = 1.50
 _REWARD_MODAL_MAX_DISMISS_ATTEMPTS = 3
+
+# Battle victory/settlement screen ("挑战成功" with bottom-right "再次挑战" + "完成")
+# where ESC does nothing and fL.select_confirm can drop to ~0.45 NCC on cloud H.264.
+_BATTLE_RESULT_RETRY_RE = re.compile(r"再次挑战")
+_BATTLE_RESULT_FINISH_RE = re.compile(r"完成")
+_BATTLE_RESULT_FINISH_CENTER_REL = (0.906, 0.898)
+_BATTLE_RESULT_IS_MAIN_PERSIST_SEC = 2.0
+_BATTLE_RESULT_IS_MAIN_COOLDOWN_SEC = 3.0
+
+
+def _map_filter_items_still_checked(frame: Any) -> bool:
+    """Return True if the left map-filter panel still shows predominantly light/checked pills."""
+    if frame is None or getattr(frame, "ndim", 0) != 3:
+        return False
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    if h < 100 or w < 100 or int(frame.shape[2]) < 3:
+        return False
+    try:
+        # Left filter list area (x=3%..26%, y=12%..86%): checked items have bright light-gray
+        # fill (~160..220), unchecked items have dark fill (~30..50).
+        roi = frame[int(0.12 * h) : int(0.86 * h), int(0.03 * w) : int(0.26 * w), :3]
+        if roi.size == 0:
+            return False
+        bright_ratio = float((roi.mean(axis=2) >= 135.0).mean())
+        return bright_ratio >= 0.32
+    except Exception:
+        return False
+
+
+def _detect_battle_result_finish_screen(task: Any) -> bool:
+    """Detect battle victory/settlement screen via bottom-right OCR ('再次挑战' + '完成')."""
+    try:
+        roi = task.box_of_screen(0.68, 0.86, 0.98, 0.96)
+        boxes = task.ocr(box=roi)
+        if not boxes:
+            return False
+        texts = [str(getattr(b, "name", "") or "") for b in boxes]
+        has_retry = any(_BATTLE_RESULT_RETRY_RE.search(t) for t in texts)
+        has_finish = any(_BATTLE_RESULT_FINISH_RE.search(t) for t in texts)
+        return has_retry and has_finish
+    except Exception as exc:
+        logger.debug("Battle settlement OCR check failed: %s", exc)
+        return False
 
 
 def _frame_looks_like_reward_modal(frame: Any) -> bool:
@@ -1068,6 +1112,23 @@ def install_hooks(
                 )
                 if ocr_res:
                     logger.info("Map filter clear fallback: clicked '清空选中' via OCR.")
+                    # Verify the panel actually cleared (first click can be swallowed during
+                    # panel slide-in animation, leaving all pills checked/bright so
+                    # dark-background fL.farm_related_icon fails to match).
+                    for clear_retry in range(2):
+                        try:
+                            self_task.sleep(0.4)
+                            if callable(getattr(self_task, "next_frame", None)):
+                                self_task.next_frame()
+                            if not _map_filter_items_still_checked(getattr(self_task, "frame", None)):
+                                break
+                            logger.info(
+                                "Map filter items still checked after '清空选中'; retrying click (%d/2).",
+                                clear_retry + 1,
+                            )
+                            self_task.click(ocr_res, after_sleep=0)
+                        except Exception:
+                            break
                     return ocr_res
                 if orig_raise:
                     from ok.task.exceptions import WaitFailedException
@@ -1268,6 +1329,10 @@ def install_hooks(
                             self_task.click_relative(*_REWARD_OK_CENTER_REL, after_sleep=0)
                         else:
                             self_task.click(target, after_sleep=0)
+                        # Wait for async WebRTC mouse_click (hold_ms=50) to complete mouse_up
+                        # BEFORE moving the cursor away, otherwise mouse_move drags off the button
+                        # during hold and cancels the click!
+                        self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
                         _park_cursor_away(self_task)
                         self_task.sleep(_REWARD_MODAL_DISMISS_SETTLE_SEC)
                         try:
@@ -1297,7 +1362,9 @@ def install_hooks(
                                 _REWARD_MODAL_MAX_DISMISS_ATTEMPTS - 1,
                             )
 
-                    extra_sleep = float(after_sleep or 0) - _REWARD_MODAL_DISMISS_SETTLE_SEC
+                    extra_sleep = float(after_sleep or 0) - (
+                        _REWARD_MODAL_CLICK_RELEASE_SEC + _REWARD_MODAL_DISMISS_SETTLE_SEC
+                    )
                     if extra_sleep > 0:
                         self_task.sleep(extra_sleep)
                     return True
@@ -1327,44 +1394,73 @@ def install_hooks(
             if res or not esc:
                 if res:
                     setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+                    setattr(self_task, "_headless_battle_result_first_seen", 0.0)
                 return res
 
             cap = _get_active_capture()
             if cap is None or not cap.connected():
                 return res
 
-            frame = getattr(self_task, "frame", None)
-            if not _frame_looks_like_reward_modal(frame):
-                setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
-                return res
-
             now = time.monotonic()
-            first_seen = float(getattr(self_task, "_headless_reward_modal_first_seen", 0.0) or 0.0)
-            last_click = float(getattr(self_task, "_headless_reward_modal_last_click", 0.0) or 0.0)
-            if first_seen <= 0.0:
-                setattr(self_task, "_headless_reward_modal_first_seen", now)
-                _park_cursor_away(self_task)
+            frame = getattr(self_task, "frame", None)
+            if _frame_looks_like_reward_modal(frame):
+                first_seen = float(getattr(self_task, "_headless_reward_modal_first_seen", 0.0) or 0.0)
+                last_click = float(getattr(self_task, "_headless_reward_modal_last_click", 0.0) or 0.0)
+                if first_seen <= 0.0:
+                    setattr(self_task, "_headless_reward_modal_first_seen", now)
+                    _park_cursor_away(self_task)
+                    return res
+
+                if (
+                    (now - first_seen) >= _REWARD_MODAL_IS_MAIN_PERSIST_SEC
+                    and (now - last_click) >= _REWARD_MODAL_IS_MAIN_CLICK_COOLDOWN_SEC
+                    and _detect_hovered_reward_modal_title(self_task)
+                ):
+                    logger.info(
+                        "Headless is_main fallback: detected persistent/hovered reward modal, "
+                        "clicking confirm and parking cursor away."
+                    )
+                    self_task.click_relative(*_REWARD_OK_CENTER_REL, after_sleep=0)
+                    self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
+                    _park_cursor_away(self_task)
+                    self_task.sleep(_REWARD_MODAL_DISMISS_SETTLE_SEC)
+                    setattr(self_task, "_headless_reward_modal_last_click", time.monotonic())
+                    setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+                    try:
+                        once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
+                        self_task._next_main_recovery_time = self_task.active_time() + once_sleep
+                    except Exception:
+                        pass
                 return res
 
-            if (
-                (now - first_seen) >= _REWARD_MODAL_IS_MAIN_PERSIST_SEC
-                and (now - last_click) >= _REWARD_MODAL_IS_MAIN_CLICK_COOLDOWN_SEC
-                and _detect_hovered_reward_modal_title(self_task)
+            setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
+
+            # Secondary safety net: battle victory/settlement screen ("再次挑战" + "完成")
+            # ignores ESC; if stuck in is_main(esc=True) >= 2s, detect via bottom-right OCR
+            # and click "完成" so DailyTask never times out for 90s.
+            br_first = float(getattr(self_task, "_headless_battle_result_first_seen", 0.0) or 0.0)
+            br_last = float(getattr(self_task, "_headless_battle_result_last_click", 0.0) or 0.0)
+            if br_first <= 0.0:
+                setattr(self_task, "_headless_battle_result_first_seen", now)
+            elif (
+                (now - br_first) >= _BATTLE_RESULT_IS_MAIN_PERSIST_SEC
+                and (now - br_last) >= _BATTLE_RESULT_IS_MAIN_COOLDOWN_SEC
             ):
-                logger.info(
-                    "Headless is_main fallback: detected persistent/hovered reward modal, "
-                    "clicking confirm and parking cursor away."
-                )
-                self_task.click_relative(*_REWARD_OK_CENTER_REL, after_sleep=0)
-                _park_cursor_away(self_task)
-                self_task.sleep(_REWARD_MODAL_DISMISS_SETTLE_SEC)
-                setattr(self_task, "_headless_reward_modal_last_click", time.monotonic())
-                setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
-                try:
-                    once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
-                    self_task._next_main_recovery_time = self_task.active_time() + once_sleep
-                except Exception:
-                    pass
+                setattr(self_task, "_headless_battle_result_last_click", now)
+                if _detect_battle_result_finish_screen(self_task):
+                    logger.info(
+                        "Headless is_main fallback: detected battle settlement ('再次挑战'/'完成'), clicking '完成'."
+                    )
+                    self_task.click_relative(*_BATTLE_RESULT_FINISH_CENTER_REL, after_sleep=0)
+                    self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
+                    _park_cursor_away(self_task)
+                    self_task.sleep(0.5)
+                    setattr(self_task, "_headless_battle_result_first_seen", 0.0)
+                    try:
+                        once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
+                        self_task._next_main_recovery_time = self_task.active_time() + once_sleep
+                    except Exception:
+                        pass
 
             return res
 
@@ -1373,6 +1469,47 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping GameFlowMixin.is_main hovered reward modal guard hook: %s", e)
         installed["is_main_hovered_reward_modal_guard"] = False
+
+    # 15. P1: WarEchoTask._handle_challenge_result OCR fallback for cloud H.264.
+    #     On the War Echoes victory screen ("挑战成功"), fL.select_confirm template can drop
+    #     to ~0.45 NCC under cloud compression, causing WarEchoTask to fail with "战斗未正常完成"
+    #     even after winning and leaving the victory screen open. Fallback to bottom-right OCR
+    #     matching both "再次挑战" and "完成" and click "完成".
+    try:
+        from src.tasks.onetime.WarEchoTask import WarEchoTask
+
+        orig_handle_challenge_result = _get_original(WarEchoTask, "_handle_challenge_result")
+
+        def _ocr_resilient_war_echo_result(self_task: Any, stage: Any) -> Any:
+            res = orig_handle_challenge_result(self_task, stage)
+            if res is not None:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            if not _detect_battle_result_finish_screen(self_task):
+                return None
+            logger.info(
+                "Headless WarEchoTask fallback: fL.select_confirm missed on victory screen; "
+                "matched '再次挑战'+'完成' via OCR, clicking '完成'."
+            )
+            return self_task._click_until_transition(
+                lambda: _detect_battle_result_finish_screen(self_task),
+                lambda wait: self_task.wait_until(
+                    self_task._stage_page,
+                    time_out=wait,
+                    settle_time=0.3,
+                    raise_if_not_found=False,
+                ),
+                point=_BATTLE_RESULT_FINISH_CENTER_REL,
+                timeout=60,
+            )
+
+        _patch(WarEchoTask, "_handle_challenge_result", _ocr_resilient_war_echo_result)
+        installed["war_echo_result_ocr_fallback"] = True
+    except Exception as e:
+        logger.debug("Skipping WarEchoTask._handle_challenge_result OCR fallback hook: %s", e)
+        installed["war_echo_result_ocr_fallback"] = False
 
     _ACTIVE = True
     return installed

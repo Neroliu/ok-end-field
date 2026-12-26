@@ -5397,6 +5397,7 @@ def test_p0_wait_pop_up_parks_cursor_retries_and_handles_hovered_modal():
                 self.clicks: list[Any] = []
                 self.moves: list[tuple[float, float]] = []
                 self.sleeps: list[float] = []
+                self.events: list[str] = []
                 self.clock = 0.0
                 self.frame = modal_frame
                 self.box = type("B", (), {"bottom": Box(0, 540, 1920, 540)})()
@@ -5407,6 +5408,7 @@ def test_p0_wait_pop_up_parks_cursor_retries_and_handles_hovered_modal():
 
             def sleep(self, sec):
                 self.sleeps.append(float(sec))
+                self.events.append("sleep")
                 self.clock += float(sec)
 
             def next_frame(self):
@@ -5432,18 +5434,26 @@ def test_p0_wait_pop_up_parks_cursor_retries_and_handles_hovered_modal():
 
             def click(self, target, after_sleep=0, **kwargs):
                 self.clicks.append(("box", getattr(target, "name", target)))
+                self.events.append("click")
 
             def click_relative(self, x, y, after_sleep=0, **kwargs):
                 self.clicks.append(("rel", round(x, 4), round(y, 4)))
+                self.events.append("click")
 
             def move_relative(self, x, y):
                 self.moves.append((round(x, 4), round(y, 4)))
+                self.events.append("move")
 
-        # 1) Normal reward_ok swallowed on 1st click (fade-in), closes on 2nd click
+        # 1) Normal reward_ok swallowed on 1st click (fade-in), closes on 2nd click;
+        #    MUST sleep for async click release BEFORE moving cursor away!
         t1 = _FakePopupTask(dismiss_on_click=2, start_hovered=False)
         assert t1.wait_pop_up(time_out=10, after_sleep=0) is True
         assert len(t1.clicks) == 2
         assert t1.moves == [(0.02, 0.5), (0.02, 0.5)]
+        # Every click must be followed by a release sleep before move_relative
+        click_idx = [i for i, e in enumerate(t1.events) if e == "click"]
+        for ci in click_idx:
+            assert t1.events[ci + 1] == "sleep" and t1.events[ci + 2] == "move"
 
         # 2) Already-hovered reward modal (fL.reward_ok misses, OCR confirms "获得奖励") -> closes on 1st click
         t2 = _FakePopupTask(dismiss_on_click=1, start_hovered=True)
@@ -5551,6 +5561,162 @@ def test_p0_is_main_hovered_reward_modal_recovery_and_no_double_click():
         uninstall_hooks()
         assert GameFlowMixin.is_main is _spy_orig_is_main
         GameFlowMixin.is_main = orig_fn  # type: ignore[method-assign]
+
+
+def test_p1_war_echo_result_ocr_fallback_and_is_main_battle_settlement():
+    """Verify Hook #15 exits WarEchoes victory screen via OCR and Hook #14 recovers if stuck in is_main."""
+    import numpy as np
+    import plugins.headless_cloud.hooks as hooks_mod
+    from ok.feature.Box import Box
+    from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+    from src.tasks.onetime.WarEchoTask import WarEchoTask
+
+    orig_war_echo = WarEchoTask._handle_challenge_result
+    orig_is_main = GameFlowMixin.is_main
+    fake_clock = {"t": 500.0}
+    orig_monotonic = hooks_mod.time.monotonic
+
+    def _spy_is_main(self_task, esc=False):
+        return False
+
+    GameFlowMixin.is_main = _spy_is_main  # type: ignore[method-assign]
+    hooks_mod.time.monotonic = lambda: fake_clock["t"]  # type: ignore[assignment]
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    try:
+        installed = install_hooks(capture_getter=lambda: fake_cap)
+        assert installed.get("war_echo_result_ocr_fallback") is True
+
+        # 1) WarEchoTask._handle_challenge_result: select_confirm misses, OCR matches 再次挑战+完成 -> clicks 完成
+        class _FakeWarEcho(WarEchoTask):
+            width = 1920
+            height = 1080
+
+            def __init__(self):
+                self.clicked_points: list[tuple[float, float]] = []
+                self.on_victory = True
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def wait_feature(self, *args, **kwargs):
+                return None  # simulate select_confirm template miss (0.45 NCC on cloud H.264)
+
+            def ocr(self, box=None, **kwargs):
+                if not self.on_victory:
+                    return []
+                return [Box(1400, 950, 120, 40, name="再次挑战"), Box(1700, 950, 100, 40, name="完成")]
+
+            def click_relative(self, x, y, **kwargs):
+                self.clicked_points.append((round(x, 3), round(y, 3)))
+                self.on_victory = False
+
+            def _stage_page(self):
+                return None if self.on_victory else "detail"
+
+            def wait_until(self, cond, **kwargs):
+                return cond()
+
+        we = _FakeWarEcho()
+        assert we._handle_challenge_result(1) == "detail"
+        assert we.clicked_points == [(0.906, 0.898)]
+
+        # 2) GameFlowMixin.is_main(esc=True): stuck >=2s on 再次挑战+完成 -> clicks 完成
+        busy_frame = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+
+        class _FakeStuckVictory(GameFlowMixin):
+            def __init__(self):
+                self.width = 1920
+                self.height = 1080
+                self.once_sleep_time = 2.0
+                self._next_main_recovery_time = 0.0
+                self.frame = busy_frame
+                self.clicks: list[tuple[float, float]] = []
+                self.moves: list[tuple[float, float]] = []
+
+            def active_time(self):
+                return fake_clock["t"]
+
+            def sleep(self, sec):
+                fake_clock["t"] += float(sec)
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def ocr(self, box=None, **kwargs):
+                return [Box(1400, 950, 120, 40, name="再次挑战"), Box(1700, 950, 100, 40, name="完成")]
+
+            def click_relative(self, x, y, **kwargs):
+                self.clicks.append((round(x, 3), round(y, 3)))
+
+            def move_relative(self, x, y):
+                self.moves.append((round(x, 2), round(y, 2)))
+
+        sv = _FakeStuckVictory()
+        assert sv.is_main(esc=True) is False
+        assert sv.clicks == []  # first frame only records timestamp
+        fake_clock["t"] += 2.2
+        assert sv.is_main(esc=True) is False
+        assert sv.clicks == [(0.906, 0.898)]
+        assert sv.moves == [(0.02, 0.5)]
+    finally:
+        hooks_mod.time.monotonic = orig_monotonic  # type: ignore[assignment]
+        uninstall_hooks()
+        assert WarEchoTask._handle_challenge_result is orig_war_echo
+        assert GameFlowMixin.is_main is _spy_is_main
+        GameFlowMixin.is_main = orig_is_main  # type: ignore[method-assign]
+
+
+def test_p1_map_filter_clear_retries_when_pills_stay_checked():
+    """Verify Hook #9 re-clicks '清空选中' if the filter panel pills stay checked/bright after 1st click."""
+    import numpy as np
+    from ok.feature.Box import Box
+    from src.core.base_mixin.runtime_mixin import RuntimeMixin
+    from src.data.FeatureList import FeatureList as fL
+
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+    install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        checked_frame = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+        cleared_frame = np.full((1080, 1920, 3), 35, dtype=np.uint8)
+
+        class _FakeFilterTask(RuntimeMixin):
+            def __init__(self):
+                self.width = 1920
+                self.height = 1080
+                self.frame = checked_frame
+                self.retry_clicks = 0
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def wait_until(self, cond, *args, **kwargs):
+                return None
+
+            def wait_click_ocr(self, **kwargs):
+                return Box(100, 970, 120, 40, name="清空选中")
+
+            def sleep(self, sec):
+                pass
+
+            def next_frame(self):
+                return self.frame
+
+            def click(self, target, **kwargs):
+                self.retry_clicks += 1
+                self.frame = cleared_frame
+
+        t = _FakeFilterTask()
+        res = t.wait_click_feature(
+            feature=fL.to_max_produce_num,
+            box=t.box_of_screen(0.117, 0.902, 0.141, 0.941),
+            time_out=10,
+            raise_if_not_found=False,
+        )
+        assert res is not None and res.name == "清空选中"
+        assert t.retry_clicks == 1
+    finally:
+        uninstall_hooks()
+
 
 
 
