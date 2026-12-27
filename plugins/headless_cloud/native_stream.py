@@ -1033,6 +1033,46 @@ def _extract_welink_config_from_sdk_msg(
 extract_welink_dispatch = _extract_welink_config_from_sdk_msg
 
 
+def _has_welink_endpoint(cfg: dict[str, Any] | None) -> bool:
+    """Return True when a parsed WeLink config has a routable ``gs_url`` or ``gs_ip``+``webrtc_port``."""
+    if not isinstance(cfg, dict):
+        return False
+    if str(cfg.get("gs_url") or "").strip():
+        return True
+    gs_ip = str(cfg.get("gs_ip") or "").strip()
+    port = _safe_int(cfg.get("webrtc_port") or cfg.get("gs_port"), 0)
+    return bool(gs_ip and port > 0)
+
+
+def _summarize_sdk_msg_shape(sdk_msg: Any) -> str:
+    """Return a redacted structural summary of ``sdk_msg`` (key names only, never secrets)."""
+    if sdk_msg is None:
+        return "None"
+    parsed: Any = sdk_msg
+    if isinstance(sdk_msg, str):
+        text = sdk_msg.strip()
+        if not text:
+            return "empty-str"
+        try:
+            parsed = json.loads(text)
+        except Exception:
+            return f"str(len={len(text)})"
+    if isinstance(parsed, dict):
+        keys = sorted(str(k) for k in parsed.keys())
+        nested_info = ""
+        for nest_key in ("schedule", "dispatchResult", "dispatchMsg"):
+            val = parsed.get(nest_key)
+            if isinstance(val, str) and val.strip().startswith("{"):
+                try:
+                    val = json.loads(val)
+                except Exception:
+                    val = None
+            if isinstance(val, dict):
+                nested_info += f", {nest_key}.keys={sorted(str(k) for k in val.keys())[:12]}"
+        return f"dict(keys={keys[:16]}{nested_info})"
+    return f"{type(parsed).__name__}"
+
+
 # ── Chromium Local Storage LevelDB Read-Only Fallback Scanner ──
 
 _LEVELDB_TABLE_MAGIC = b"\x57\xfb\x80\x8b\x24\x75\x47\xdb"
@@ -2024,6 +2064,7 @@ class HypergryphCloudHttpClient:
             return not (stop_event is not None and stop_event.is_set())
 
         # Step 1: Dispatch with 21002 / 12105 backoff
+        incomplete_sdk_polls = 0
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 raise RuntimeError("已取消云游戏排队分配")
@@ -2033,12 +2074,26 @@ class HypergryphCloudHttpClient:
                 session_id = str(data.get("session_id") or "").strip()
                 sdk_msg = data.get("sdk_msg")
                 if sdk_msg:
-                    self.queue_info = None
-                    return _extract_welink_config_from_sdk_msg(
+                    cfg = _extract_welink_config_from_sdk_msg(
                         sdk_msg,
                         tenant_info=self.tenant_info,
                         resolution=self.resolution,
                     )
+                    if _has_welink_endpoint(cfg):
+                        self.queue_info = None
+                        return cfg
+                    logger.warning(
+                        "Hypergryph dispatch returned sdk_msg without gs_url/gs_ip "
+                        "(session_id=%s, status=%r, shape=%s); %s",
+                        session_id,
+                        data.get("status"),
+                        _summarize_sdk_msg_shape(sdk_msg),
+                        "falling back to poll" if session_id else "cannot continue",
+                    )
+                    if not session_id:
+                        raise RuntimeError(
+                            "Hypergryph 会话调度返回的 sdk_msg 缺少有效游戏服地址 (gs_url/gs_ip)"
+                        )
                 if session_id:
                     self.queue_info = {
                         "session_id": session_id,
@@ -2085,12 +2140,28 @@ class HypergryphCloudHttpClient:
                 data = polled.get("data") or {}
                 sdk_msg = data.get("sdk_msg")
                 if sdk_msg:
-                    self.queue_info = None
-                    return _extract_welink_config_from_sdk_msg(
+                    cfg = _extract_welink_config_from_sdk_msg(
                         sdk_msg,
                         tenant_info=self.tenant_info,
                         resolution=self.resolution,
                     )
+                    if _has_welink_endpoint(cfg):
+                        self.queue_info = None
+                        return cfg
+                    incomplete_sdk_polls += 1
+                    logger.warning(
+                        "Hypergryph poll(%s) returned sdk_msg without gs_url/gs_ip "
+                        "(attempt=%d, status=%r, shape=%s)",
+                        session_id,
+                        incomplete_sdk_polls,
+                        data.get("status"),
+                        _summarize_sdk_msg_shape(sdk_msg),
+                    )
+                    if incomplete_sdk_polls >= 3:
+                        self.cancel_session(session_id)
+                        raise RuntimeError(
+                            "Hypergryph 会话轮询持续返回缺少游戏服地址的 sdk_msg (gs_url/gs_ip 为空)"
+                        )
                 self.queue_info = {
                     "session_id": session_id,
                     "status": data.get("status"),
@@ -2456,6 +2527,12 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
         self._game_data_handler = game_data_handler
         self._on_session_ended = on_session_ended
 
+        ws_url_str = str(welink_config.get("ws_url") or "").strip()
+        if ws_url_str.rstrip("/").endswith("/ws-proxy") and not _has_welink_endpoint(welink_config):
+            raise CaptureException(
+                "原生云游戏调度缺少有效游戏服地址 (gs_url/gs_ip 为空)，无法连接 WeLink ws-proxy"
+            )
+
         w, h = self._size
         req_payload = {
             "game_id": "okef",
@@ -2470,12 +2547,14 @@ class NativeStreamCaptureMethod(_OkBaseCaptureMethod):
         self.session_id = str(created["session_id"])
         self._session_state = str(created.get("state") or "connecting")
         logger.info(
-            "Created cgm-webrtc native session %s (protocol=%s, state=%s, size=%dx%d)",
+            "Created cgm-webrtc native session %s (protocol=%s, state=%s, size=%dx%d, gs_url=%s, port=%s)",
             self.session_id,
             created.get("protocol", "welink"),
             self._session_state,
             w,
             h,
+            str(welink_config.get("gs_url") or "(multi-isp)"),
+            welink_config.get("webrtc_port") or welink_config.get("gs_port") or 0,
         )
 
         # Start /events WebSocket listener immediately so early RequestLaunchInfo/RequestLogin RPCs are answered

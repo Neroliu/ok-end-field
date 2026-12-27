@@ -1511,5 +1511,88 @@ def install_hooks(
         logger.debug("Skipping WarEchoTask._handle_challenge_result OCR fallback hook: %s", e)
         installed["war_echo_result_ocr_fallback"] = False
 
+    # 16. P1: DemoBattleTask.enter_page 'f' key fallback under cloud pointer-lock.
+    #     Upstream calls wait_click_feature(fL.enter_demo, ..., alt=True) which Alt+clicks the
+    #     'F 进入演算' interaction prompt; under cloud pointer-lock WebRTC input, that click can
+    #     silently fail to trigger interaction, leaving the character in front of the monument.
+    try:
+        from src.data.FeatureList import FeatureList as _fL
+        from src.tasks.onetime.DemoBattleTask import DemoBattleTask
+
+        orig_enter_page = _get_original(DemoBattleTask, "enter_page")
+
+        def _f_fallback_demo_enter_page(self_task: Any) -> Any:
+            res = orig_enter_page(self_task)
+            cap = _get_active_capture()
+            if not res or cap is None or not cap.connected():
+                return res
+            try:
+                enter_box = self_task.box_of_screen(0.653, 0.574, 0.679, 0.817)
+                for attempt in range(2):
+                    if callable(getattr(self_task, "next_frame", None)):
+                        self_task.next_frame()
+                    if not self_task.find_one(feature=_fL.enter_demo, box=enter_box):
+                        break
+                    logger.info(
+                        "DemoBattleTask.enter_page: fL.enter_demo still visible after Alt+click; "
+                        "sending 'f' key fallback (%d/2).",
+                        attempt + 1,
+                    )
+                    self_task.press_key("f")
+                    self_task.sleep(1.0)
+                else:
+                    if callable(getattr(self_task, "wait_ui_stable", None)):
+                        self_task.wait_ui_stable(refresh_interval=1)
+            except Exception as demo_err:
+                logger.debug("DemoBattleTask.enter_page 'f' fallback check failed: %s", demo_err)
+            return res
+
+        _patch(DemoBattleTask, "enter_page", _f_fallback_demo_enter_page)
+        installed["demo_enter_page_f_fallback"] = True
+    except Exception as e:
+        logger.debug("Skipping DemoBattleTask.enter_page 'f' fallback hook: %s", e)
+        installed["demo_enter_page_f_fallback"] = False
+
+    # 17. P1: ActivityBattleTask._select_activity announcement banner dismissal.
+    #     Pressing F7 to open the Activity Center can first display a full-screen new-event
+    #     announcement banner (e.g. '密境行者 — 新内容已开放') covering the left-hand activity
+    #     list so OCR never sees '战争回响'. Sending a single ESC closes the banner and reveals
+    #     the Activity Center underneath.
+    try:
+        from src.tasks.onetime.ActivityBattleTask import ActivityBattleTask
+
+        orig_select_activity = _get_original(ActivityBattleTask, "_select_activity")
+
+        def _banner_aware_select_activity(self_task: Any, matcher: Any) -> Any:
+            res = orig_select_activity(self_task, matcher)
+            if res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                if callable(getattr(self_task, "is_main", None)) and self_task.is_main(esc=False):
+                    return res
+                logger.info(
+                    "ActivityBattleTask._select_activity: entry not found after F7; "
+                    "sending ESC to dismiss any announcement banner and retrying OCR."
+                )
+                self_task.press_key("esc")
+                self_task.sleep(0.8)
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                if callable(getattr(self_task, "is_main", None)) and self_task.is_main(esc=False):
+                    return res
+                return self_task.wait_click_ocr(match=matcher, box=self_task.box.left, time_out=5)
+            except Exception as act_err:
+                logger.debug("ActivityBattleTask._select_activity banner recovery failed: %s", act_err)
+                return res
+
+        _patch(ActivityBattleTask, "_select_activity", _banner_aware_select_activity)
+        installed["activity_center_banner_dismiss"] = True
+    except Exception as e:
+        logger.debug("Skipping ActivityBattleTask._select_activity banner dismiss hook: %s", e)
+        installed["activity_center_banner_dismiss"] = False
+
     _ACTIVE = True
     return installed

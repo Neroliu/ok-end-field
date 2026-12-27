@@ -5718,6 +5718,138 @@ def test_p1_map_filter_clear_retries_when_pills_stay_checked():
         uninstall_hooks()
 
 
+def test_p1_demo_enter_page_f_fallback_and_activity_banner_dismiss():
+    """Verify Hook #16 sends 'f' if enter_demo remains visible, and Hook #17 sends ESC for F7 banner."""
+    from ok.feature.Box import Box
+    from src.data.FeatureList import FeatureList as fL
+    from src.tasks.onetime.ActivityBattleTask import ActivityBattleTask
+    from src.tasks.onetime.DemoBattleTask import DemoBattleTask
+
+    orig_enter_page = DemoBattleTask.enter_page
+    orig_select_activity = ActivityBattleTask._select_activity
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+
+    installed = install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        assert installed["demo_enter_page_f_fallback"] is True
+        assert installed["activity_center_banner_dismiss"] is True
+
+        # 1. DemoBattleTask.enter_page: Alt+click leaves enter_demo visible -> Hook #16 presses 'f'
+        class _FakeDemo(DemoBattleTask):
+            width = 1920
+            height = 1080
+
+            def __init__(self):
+                self.still_visible = True
+                self.keys = []
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def wait_click_feature(self, **kwargs):
+                return True
+
+            def wait_ui_stable(self, **kwargs):
+                return True
+
+            def next_frame(self):
+                return None
+
+            def find_one(self, feature=None, box=None, **kwargs):
+                if feature == fL.enter_demo and self.still_visible:
+                    return Box(1260, 680, 40, 30, name="enter_demo")
+                return None
+
+            def press_key(self, key):
+                self.keys.append(key)
+                if key == "f":
+                    self.still_visible = False
+
+            def sleep(self, sec):
+                pass
+
+        demo = _FakeDemo()
+        assert demo.enter_page() is True
+        assert demo.keys == ["f"]
+
+        # 2. ActivityBattleTask._select_activity: F7 opens announcement banner -> Hook #17 sends ESC & retries OCR
+        class _FakeAct(ActivityBattleTask):
+            def __init__(self):
+                self.keys = []
+                self.banner_open = True
+                self.box = type("B", (), {"left": Box(0, 0, 500, 1080)})()
+
+            def press_key(self, key):
+                self.keys.append(key)
+                if key == "esc":
+                    self.banner_open = False
+
+            def sleep(self, sec):
+                pass
+
+            def next_frame(self):
+                return None
+
+            def is_main(self, esc=False):
+                return False
+
+            def wait_click_ocr(self, match=None, box=None, time_out=5):
+                if self.banner_open:
+                    return None
+                return Box(100, 400, 120, 40, name="战争回响")
+
+        act = _FakeAct()
+        res = act._select_activity("战争回响")
+        assert res is not None and res.name == "战争回响"
+        assert act.keys == ["f7", "esc"]
+    finally:
+        uninstall_hooks()
+        assert DemoBattleTask.enter_page is orig_enter_page
+        assert ActivityBattleTask._select_activity is orig_select_activity
+
+
+def test_welink_dispatch_ignores_incomplete_sdk_msg_and_polls():
+    """dispatch_and_wait must not return empty gs_url config from placeholder sdk_msg; falls back to poll."""
+    from plugins.headless_cloud.native_stream import (
+        HypergryphCloudHttpClient,
+        _has_welink_endpoint,
+    )
+
+    assert _has_welink_endpoint({"ws_url": "wss://x/ws-proxy", "gs_url": "", "gs_ip": "", "webrtc_port": 0}) is False
+    assert _has_welink_endpoint({"gs_url": "ws://1.2.3.4:22272"}) is True
+    assert _has_welink_endpoint({"gs_url": "", "gs_ip": '[{"type":"CTCC","lineIp":"1.2.3.4"}]', "webrtc_port": 22272}) is True
+
+    client = HypergryphCloudHttpClient(sessions_dir="/tmp/nonexistent_okef_test_sessions")
+    client.tenant_info = {"tenant_key": "tk", "host_url": "https://isp.example"}
+    poll_calls = []
+
+    client.dispatch_session = lambda **kw: {  # type: ignore[method-assign]
+        "ok": True,
+        "data": {
+            "session_id": "sess-123",
+            "status": 1,
+            "sdk_msg": "{}",  # placeholder without gsIp/gsUrl
+        },
+    }
+
+    def _fake_poll(sid):
+        poll_calls.append(sid)
+        return {
+            "ok": True,
+            "data": {
+                "session_id": sid,
+                "status": 2,
+                "sdk_msg": '{"gsIp":"27.128.219.186","gsPort":22272,"gsVer":"5.17.0"}',
+            },
+        }
+
+    client.poll_session = _fake_poll  # type: ignore[method-assign]
+    cfg = client.dispatch_and_wait(node_id="node-1", timeout=10.0, poll_interval=0.01)
+    assert poll_calls == ["sess-123"]
+    assert cfg["gs_url"] == "ws://27.128.219.186:22272"
+
+
+
 
 
 
