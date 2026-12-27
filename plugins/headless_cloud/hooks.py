@@ -54,6 +54,35 @@ _BATTLE_RESULT_FINISH_CENTER_REL = (0.906, 0.898)
 _BATTLE_RESULT_IS_MAIN_PERSIST_SEC = 2.0
 _BATTLE_RESULT_IS_MAIN_COOLDOWN_SEC = 3.0
 
+# One-time unlock modal ("已解锁获得以下装备制造模板" + yellow "确认" button) that
+# blocks CraftWeaponTask and ignores ESC during ensure_main().
+_UNLOCK_MODAL_TITLE_RE = re.compile(r"(已解锁|装备制造模板)")
+_UNLOCK_MODAL_CONFIRM_RE = re.compile(r"^确认$")
+_UNLOCK_MODAL_CONFIRM_CENTER_REL = (0.50, 0.648)
+
+
+def _detect_unlock_confirm_modal(task: Any) -> Any:
+    """Detect blocking unlock banner ('已解锁...' + '确认') via center OCR; returns confirm box or None."""
+    try:
+        roi = task.box_of_screen(0.30, 0.36, 0.70, 0.72)
+        boxes = task.ocr(box=roi)
+        if not boxes:
+            return None
+        has_title = False
+        confirm_box = None
+        for b in boxes:
+            text = str(getattr(b, "name", "") or "").strip()
+            if _UNLOCK_MODAL_TITLE_RE.search(text):
+                has_title = True
+            if _UNLOCK_MODAL_CONFIRM_RE.search(text):
+                confirm_box = b
+        if has_title and confirm_box is not None:
+            return confirm_box
+        return None
+    except Exception as exc:
+        logger.debug("Unlock confirm modal OCR check failed: %s", exc)
+        return None
+
 
 def _map_filter_items_still_checked(frame: Any) -> bool:
     """Return True if the left map-filter panel still shows predominantly light/checked pills."""
@@ -1162,12 +1191,16 @@ def install_hooks(
             cap = _get_active_capture()
             if cap is None or not cap.connected():
                 return res
-            box_name = str(getattr(x, "name", "") or "")
+            box_name = str(getattr(x, "name", "") or kwargs.get("name", "") or "")
             battle_ctx = getattr(self_task, "battle_ctx", None)
-            is_reward_prompt = ("领取奖励" in box_name) or (
+            is_space_claim = "space_get_claim" in box_name.lower()
+            is_reward_prompt = is_space_claim or ("领取奖励" in box_name) or (
                 battle_ctx is not None and not getattr(battle_ctx, "is_extra_mode", False) and "领取" in box_name
             )
-            if is_reward_prompt and battle_ctx is not None and not getattr(battle_ctx, "is_extra_mode", False):
+            if is_reward_prompt and (
+                is_space_claim
+                or (battle_ctx is not None and not getattr(battle_ctx, "is_extra_mode", False))
+            ):
                 try:
                     self_task.sleep(0.8)
                     if not self_task.find_one(feature=_fL.get_claim_page):
@@ -1461,6 +1494,22 @@ def install_hooks(
                         self_task._next_main_recovery_time = self_task.active_time() + once_sleep
                     except Exception:
                         pass
+                else:
+                    unlock_confirm = _detect_unlock_confirm_modal(self_task)
+                    if unlock_confirm is not None:
+                        logger.info(
+                            "Headless is_main fallback: detected blocking unlock modal ('已解锁...'), clicking '确认'."
+                        )
+                        self_task.click(unlock_confirm, after_sleep=0)
+                        self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
+                        _park_cursor_away(self_task)
+                        self_task.sleep(0.5)
+                        setattr(self_task, "_headless_battle_result_first_seen", 0.0)
+                        try:
+                            once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
+                            self_task._next_main_recovery_time = self_task.active_time() + once_sleep
+                        except Exception:
+                            pass
 
             return res
 
@@ -1593,6 +1642,79 @@ def install_hooks(
     except Exception as e:
         logger.debug("Skipping ActivityBattleTask._select_activity banner dismiss hook: %s", e)
         installed["activity_center_banner_dismiss"] = False
+
+    # 18. P1: CraftWeaponTask.make_weapon unlock-modal recovery.
+    #     Opening the Equipment Crafting page can pop up a one-time '已解锁获得以下装备制造模板'
+    #     banner with a yellow '确认' button that ignores ESC, causing CraftWeaponTask to fail
+    #     and trapping the subsequent DailyTask ensure_main() in a 90s ESC timeout.
+    try:
+        from src.data.FeatureList import FeatureList as _fL
+        from src.tasks.onetime.CraftWeaponTask import CraftWeaponTask
+
+        orig_make_weapon = _get_original(CraftWeaponTask, "make_weapon")
+
+        def _unlock_modal_safe_make_weapon(self_task: Any) -> Any:
+            res = orig_make_weapon(self_task)
+            if res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                unlock_confirm = _detect_unlock_confirm_modal(self_task)
+                if unlock_confirm is None:
+                    return res
+                logger.info(
+                    "CraftWeaponTask.make_weapon: dismissing '已解锁获得以下装备制造模板' modal and retrying craft."
+                )
+                self_task.click(unlock_confirm, after_sleep=0)
+                self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
+                _park_cursor_away(self_task)
+                self_task.sleep(0.6)
+                if callable(getattr(self_task, "next_frame", None)):
+                    self_task.next_frame()
+                tab_matcher = getattr(
+                    getattr(getattr(self_task, "lang", None), "daily_routine_mixin", None),
+                    "k_557911d7",
+                    None,
+                )
+                if tab_matcher is not None and callable(getattr(self_task, "wait_click_ocr", None)):
+                    self_task.wait_click_ocr(
+                        match=tab_matcher,
+                        box=self_task.box_of_screen(0, 0, 0.5, 80 / 1080),
+                        time_out=3,
+                        recheck_time=1,
+                        after_sleep=1,
+                    )
+                if self_task.wait_click_feature(
+                    feature=_fL.select_confirm,
+                    box=self_task.box_of_screen(0.938, 0.902, 0.964, 0.941),
+                    time_out=5,
+                    raise_if_not_found=False,
+                ):
+                    self_task.wait_pop_up()
+                    runner = getattr(self_task, "daily_runner", None)
+                    details = getattr(runner, "failure_details", None)
+                    if isinstance(details, dict):
+                        cur_name = (
+                            runner.get_current_task_name()
+                            if callable(getattr(runner, "get_current_task_name", None))
+                            else None
+                        )
+                        if cur_name and cur_name in details:
+                            details.pop(cur_name, None)
+                    return True
+            except Exception as craft_err:
+                logger.debug("CraftWeaponTask unlock modal recovery failed: %s", craft_err)
+            return res
+
+        _patch(CraftWeaponTask, "make_weapon", _unlock_modal_safe_make_weapon)
+        installed["craft_weapon_unlock_modal_guard"] = True
+    except Exception as e:
+        logger.debug("Skipping CraftWeaponTask.make_weapon unlock modal guard hook: %s", e)
+        installed["craft_weapon_unlock_modal_guard"] = False
 
     _ACTIVE = True
     return installed

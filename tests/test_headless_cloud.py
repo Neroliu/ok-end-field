@@ -5849,6 +5849,204 @@ def test_welink_dispatch_ignores_incomplete_sdk_msg_and_polls():
     assert cfg["gs_url"] == "ws://27.128.219.186:22272"
 
 
+def test_p1_space_get_claim_f_fallback_and_craft_unlock_modal_guards():
+    """Verify:
+    1. Hook #10 triggers 'f' fallback when click_with_alt is called with int coords and name='space_get_claim'.
+    2. Hook #14 dismisses blocking '已解锁获得以下装备制造模板' + '确认' modal when stuck in is_main(esc=True) >= 2s.
+    3. Hook #18 recovers CraftWeaponTask.make_weapon() when unlock modal blocks select_confirm.
+    """
+    import numpy as np
+    from ok.feature.Box import Box
+    import plugins.headless_cloud.hooks as hooks_mod
+    from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+    from src.core.base_mixin.runtime_mixin import RuntimeMixin
+    from src.data.FeatureList import FeatureList as fL
+    from src.tasks.onetime.CraftWeaponTask import CraftWeaponTask
+
+    orig_click_with_alt = RuntimeMixin.click_with_alt
+    orig_is_main = GameFlowMixin.is_main
+    orig_make_weapon = CraftWeaponTask.make_weapon
+    orig_monotonic = hooks_mod.time.monotonic
+
+    fake_clock = {"t": 500.0}
+    hooks_mod.time.monotonic = lambda: fake_clock["t"]  # type: ignore[assignment]
+
+    def _spy_click_with_alt(self_task, x=-1, y=-1, *args, **kwargs):
+        self_task.alt_calls.append((x, y, kwargs.get("name")))
+        return None
+
+    def _spy_is_main(self_task, esc=False):
+        return False
+
+    RuntimeMixin.click_with_alt = _spy_click_with_alt  # type: ignore[method-assign]
+    GameFlowMixin.is_main = _spy_is_main  # type: ignore[method-assign]
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+
+    try:
+        installed = install_hooks(capture_getter=lambda: fake_cap)
+        assert installed["battle_reward_f_fallback"] is True
+        assert installed["is_main_hovered_reward_modal_guard"] is True
+        assert installed["craft_weapon_unlock_modal_guard"] is True
+
+        # 1. Hook #10: wait_click_feature(..., alt=True) passes integer x,y + name="space_get_claim"
+        class _FakeSpaceClaimTask(RuntimeMixin):
+            def __init__(self):
+                self.alt_calls = []
+                self.keys = []
+
+            def sleep(self, sec):
+                pass
+
+            def find_one(self, feature=None, **kwargs):
+                return None  # get_claim_page did not open
+
+            def press_key(self, key):
+                self.keys.append(key)
+
+        sc = _FakeSpaceClaimTask()
+        sc.click_with_alt(1283, 725, name="space_get_claim")
+        assert sc.alt_calls == [(1283, 725, "space_get_claim")]
+        assert sc.keys == ["f"]
+
+        # 2. Hook #14: is_main(esc=True) detects unlock modal after >=2s and clicks '确认'
+        confirm_box = Box(860, 740, 200, 56, name="确认")
+
+        class _FakeUnlockIsMain(GameFlowMixin):
+            width = 1920
+            height = 1080
+            once_sleep_time = 2.0
+
+            def __init__(self):
+                self._frame = np.full((1080, 1920, 3), 20, dtype=np.uint8)
+                self.clicks = []
+                self.moves = []
+
+            @property
+            def frame(self):
+                return self._frame
+
+            def active_time(self):
+                return fake_clock["t"]
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def ocr(self, box=None, **kwargs):
+                # Bottom-right battle settlement box has no battle result text
+                if box is not None and box.x > 1000:
+                    return []
+                # Center unlock modal ROI (0.30, 0.36, 0.70, 0.72) contains both title & '确认'
+                return [Box(640, 420, 640, 50, name="已解锁获得以下装备制造模板"), confirm_box]
+
+            def click(self, target, after_sleep=0, **kwargs):
+                self.clicks.append(target)
+
+            def sleep(self, sec):
+                pass
+
+            def move_relative(self, x, y):
+                self.moves.append((round(x, 2), round(y, 2)))
+
+        um = _FakeUnlockIsMain()
+        assert um.is_main(esc=True) is False
+        assert um.clicks == []
+        fake_clock["t"] += 2.2
+        assert um.is_main(esc=True) is False
+        assert um.clicks == [confirm_box]
+        assert um.moves == [(0.02, 0.5)]
+
+        # 3. Hook #18: CraftWeaponTask.make_weapon dismisses unlock modal and retries select_confirm
+        class _FakeRunner:
+            def __init__(self):
+                self.failure_details = {}
+
+            def get_current_task_name(self):
+                return "⭐造装备"
+
+        class _FakeCraftTask(CraftWeaponTask):
+            width = 1920
+            height = 1080
+
+            def __init__(self):
+                self.modal_open = True
+                self.clicked = []
+                self.wait_pop_up_calls = 0
+                self.daily_runner = _FakeRunner()
+                self.box = type("B", (), {"right": Box(960, 0, 960, 1080)})()
+                self.lang = type(
+                    "L",
+                    (),
+                    {"daily_routine_mixin": type("D", (), {"k_1faf3321": "装备", "k_557911d7": "套组装备制造"})()},
+                )()
+
+            def info_set(self, key, value, **kwargs):
+                pass
+
+            def log_info(self, msg):
+                pass
+
+            def back(self):
+                pass
+
+            def mark_task_failure(self, msg, task_name=None):
+                self.daily_runner.failure_details["⭐造装备"] = msg
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def wait_click_ocr(self, match=None, **kwargs):
+                if match == "装备":
+                    return Box(1200, 300, 100, 40, name="装备")
+                if match == "套组装备制造" and not self.modal_open:
+                    self.clicked.append("套组装备制造")
+                    return Box(200, 20, 160, 40, name="套组装备制造")
+                return None
+
+            def wait_click_feature(self, feature=None, **kwargs):
+                if feature == fL.select_confirm:
+                    if self.modal_open:
+                        return False
+                    self.clicked.append("select_confirm")
+                    return True
+                return False
+
+            def next_frame(self):
+                return None
+
+            def ocr(self, box=None, **kwargs):
+                if not self.modal_open:
+                    return []
+                return [Box(640, 420, 640, 50, name="已解锁获得以下装备制造模板"), confirm_box]
+
+            def click(self, target, after_sleep=0, **kwargs):
+                self.clicked.append(getattr(target, "name", target))
+                if target is confirm_box:
+                    self.modal_open = False
+
+            def move_relative(self, x, y):
+                pass
+
+            def sleep(self, sec):
+                pass
+
+            def wait_pop_up(self, **kwargs):
+                self.wait_pop_up_calls += 1
+                return True
+
+        ct = _FakeCraftTask()
+        assert ct.make_weapon() is True
+        assert ct.clicked == ["确认", "套组装备制造", "select_confirm"]
+        assert ct.wait_pop_up_calls == 1
+        assert ct.daily_runner.failure_details == {}
+    finally:
+        hooks_mod.time.monotonic = orig_monotonic  # type: ignore[assignment]
+        uninstall_hooks()
+        RuntimeMixin.click_with_alt = orig_click_with_alt  # type: ignore[method-assign]
+        GameFlowMixin.is_main = orig_is_main  # type: ignore[method-assign]
+        assert CraftWeaponTask.make_weapon is orig_make_weapon
+
+
+
 
 
 
