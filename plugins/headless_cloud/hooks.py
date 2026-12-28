@@ -1519,15 +1519,57 @@ def install_hooks(
         logger.debug("Skipping GameFlowMixin.is_main hovered reward modal guard hook: %s", e)
         installed["is_main_hovered_reward_modal_guard"] = False
 
-    # 15. P1: WarEchoTask._handle_challenge_result OCR fallback for cloud H.264.
+    # 15. P1: WarEchoTask._handle_challenge_result & _stage_page OCR fallback for cloud H.264.
     #     On the War Echoes victory screen ("挑战成功"), fL.select_confirm template can drop
-    #     to ~0.45 NCC under cloud compression, causing WarEchoTask to fail with "战斗未正常完成"
-    #     even after winning and leaving the victory screen open. Fallback to bottom-right OCR
-    #     matching both "再次挑战" and "完成" and click "完成".
+    #     to ~0.45 NCC under cloud compression, and on the War Echoes stage detail screen
+    #     ("开始挑战"), fL.to_max_produce_num can drop to ~0.20 NCC on inverted/dimmed icons,
+    #     causing WarEchoTask to fail with "战斗未正常完成" even after winning and returning
+    #     to the stage page. Fallback to bottom-right OCR for both screens.
     try:
+        from src.data.FeatureList import FeatureList as _fL
+        from src.tasks.onetime.ActivityBattleTask import ActivityBattleTask
         from src.tasks.onetime.WarEchoTask import WarEchoTask
 
         orig_handle_challenge_result = _get_original(WarEchoTask, "_handle_challenge_result")
+        orig_war_echo_stage_page = _get_original(WarEchoTask, "_stage_page")
+        orig_click_challenge_button = _get_original(ActivityBattleTask, "_click_challenge_button")
+        _WAR_ECHO_START_CHALLENGE_RE = re.compile(r"开始挑战")
+
+        def _ocr_resilient_war_echo_stage_page(self_task: Any) -> Any:
+            res = orig_war_echo_stage_page(self_task)
+            if res is not None:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected():
+                return res
+            try:
+                btn_box = self_task.box_of_screen(0.78, 0.87, 0.98, 0.97)
+                if self_task.ocr(box=btn_box, match=_WAR_ECHO_START_CHALLENGE_RE):
+                    return "detail"
+            except Exception as exc:
+                logger.debug("WarEchoTask._stage_page OCR fallback failed: %s", exc)
+            return None
+
+        def _ocr_resilient_click_challenge_button(self_task: Any, feature: Any) -> Any:
+            res = orig_click_challenge_button(self_task, feature)
+            if res:
+                return res
+            cap = _get_active_capture()
+            if cap is None or not cap.connected() or feature != _fL.to_max_produce_num:
+                return res
+            try:
+                btn_box = self_task.box_of_screen(0.78, 0.87, 0.98, 0.97)
+                ocr_hit = self_task.wait_click_ocr(
+                    match=_WAR_ECHO_START_CHALLENGE_RE,
+                    box=btn_box,
+                    time_out=3,
+                )
+                if ocr_hit:
+                    logger.info("ActivityBattleTask._click_challenge_button: clicked '开始挑战' via OCR fallback.")
+                    return ocr_hit
+            except Exception as exc:
+                logger.debug("ActivityBattleTask._click_challenge_button OCR fallback failed: %s", exc)
+            return res
 
         def _ocr_resilient_war_echo_result(self_task: Any, stage: Any) -> Any:
             res = orig_handle_challenge_result(self_task, stage)
@@ -1554,7 +1596,9 @@ def install_hooks(
                 timeout=60,
             )
 
+        _patch(WarEchoTask, "_stage_page", _ocr_resilient_war_echo_stage_page)
         _patch(WarEchoTask, "_handle_challenge_result", _ocr_resilient_war_echo_result)
+        _patch(ActivityBattleTask, "_click_challenge_button", _ocr_resilient_click_challenge_button)
         installed["war_echo_result_ocr_fallback"] = True
     except Exception as e:
         logger.debug("Skipping WarEchoTask._handle_challenge_result OCR fallback hook: %s", e)

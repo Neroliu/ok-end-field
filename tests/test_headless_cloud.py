@@ -6046,6 +6046,65 @@ def test_p1_space_get_claim_f_fallback_and_craft_unlock_modal_guards():
         assert CraftWeaponTask.make_weapon is orig_make_weapon
 
 
+def test_p1_war_echo_stage_page_and_challenge_button_ocr_fallback(monkeypatch):
+    """Verify Hook #15 falls back to OCR '开始挑战' when fL.to_max_produce_num misses on detail page."""
+    import importlib.util
+    import json
+    import sys
+
+    if importlib.util.find_spec("json5") is None and "json5" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "json5", json)
+
+    from ok.feature.Box import Box
+    from src.data.FeatureList import FeatureList as fL
+    from src.tasks.onetime.ActivityBattleTask import ActivityBattleTask
+    from src.tasks.onetime.WarEchoTask import WarEchoTask
+
+    orig_stage_page = WarEchoTask._stage_page
+    orig_click_btn = ActivityBattleTask._click_challenge_button
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+
+    install_hooks(capture_getter=lambda: fake_cap)
+    try:
+        class _FakeWarEchoDetail(WarEchoTask):
+            width = 1920
+            height = 1080
+
+            def __init__(self):
+                self.ocr_clicks = []
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(int(x1 * self.width), int(y1 * self.height), int((x2 - x1) * self.width), int((y2 - y1) * self.height))
+
+            def _is_overview(self):
+                return False
+
+            def find_one(self, feature=None, box=None, **kwargs):
+                return None  # to_max_produce_num scored 0.20 under H.264
+
+            def wait_click_feature(self, **kwargs):
+                return False
+
+            def ocr(self, box=None, match=None, **kwargs):
+                return [Box(1600, 960, 140, 44, name="开始挑战")]
+
+            def wait_click_ocr(self, match=None, box=None, time_out=3, **kwargs):
+                hit = Box(1600, 960, 140, 44, name="开始挑战")
+                self.ocr_clicks.append(hit.name)
+                return hit
+
+        we = _FakeWarEchoDetail()
+        assert we._stage_page() == "detail"
+        clicked = we._click_challenge_button(fL.to_max_produce_num)
+        assert clicked and clicked.name == "开始挑战"
+        assert we.ocr_clicks == ["开始挑战"]
+    finally:
+        uninstall_hooks()
+        assert WarEchoTask._stage_page is orig_stage_page
+        assert ActivityBattleTask._click_challenge_button is orig_click_btn
+
+
+
 
 
 
