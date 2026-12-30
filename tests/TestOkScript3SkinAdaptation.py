@@ -291,6 +291,156 @@ class TestOkScript3SkinAdaptation(unittest.TestCase):
         box.plus_button.click()
         config.__setitem__.assert_called_once_with("x", -0.75)
 
+    def test_cloud_resize_validates_page_and_size_before_saving(self):
+        from src.cloud.resolution import RESOLUTIONS
+
+        for scenario in ("normal", "replaced", "wrong_size", "closed"):
+            with self.subTest(scenario=scenario):
+                host = QWidget()
+                self.addCleanup(host.deleteLater)
+                popover = ConnectionPopover(host)
+                combo = popover._cloud_resize_notifier.combo
+                original = combo.currentIndex()
+                target = (original + 1) % len(RESOLUTIONS)
+                manager = MagicMock()
+                manager.get_preferred_device.return_value = {"device": "browser"}
+                page = SimpleNamespace(closed=False)
+                page.is_closed = lambda: page.closed
+                manager.capture_method = SimpleNamespace(page=page, _size=RESOLUTIONS[original])
+                og.device_manager = manager
+                with (
+                    patch.object(popover, "_refresh_device_state"),
+                    patch("src.patches.cloud_resolution_patch.cloud_browser_open", return_value=True),
+                    patch("src.patches.cloud_resolution_patch.resize_cloud_browser", return_value=True),
+                    patch("PySide6.QtWidgets.QMessageBox.warning") as warning,
+                    patch("src.patches.cloud_resolution_patch.apply_cloud_resolution", return_value=None) as save,
+                ):
+                    combo.setCurrentIndex(target)
+                    combo.activated.emit(target)
+                    worker = threading.Thread(target=manager.handler.post.call_args.args[0])
+                    worker.start()
+                    worker.join()
+                    manager.capture_method = SimpleNamespace(
+                        page=SimpleNamespace(is_closed=lambda: False) if scenario == "replaced" else page,
+                        _size=RESOLUTIONS[original] if scenario == "wrong_size" else RESOLUTIONS[target],
+                    )
+                    page.closed = scenario == "closed"
+                    self.app.processEvents()
+                    if scenario == "normal":
+                        self.assertEqual(combo.currentIndex(), target)
+                        save.assert_called_once()
+                        warning.assert_not_called()
+                    else:
+                        self.assertEqual(combo.currentIndex(), original)
+                        save.assert_not_called()
+                        warning.assert_called_once()
+
+    def test_cloud_resize_retries_current_size_when_viewport_unknown(self):
+        from src.cloud.resolution import RESOLUTIONS
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        manager = MagicMock()
+        manager.get_preferred_device.return_value = {"device": "browser"}
+        page = SimpleNamespace(is_closed=lambda: False)
+        og.device_manager = manager
+        with (
+            patch.object(ConnectionPopover, "_refresh_device_state"),
+            patch("src.patches.cloud_resolution_patch.cloud_browser_open", return_value=True),
+            patch("src.patches.cloud_resolution_patch.resize_cloud_browser", return_value=True) as resize,
+            patch("src.patches.cloud_resolution_patch.apply_cloud_resolution", return_value=None),
+        ):
+            popover = ConnectionPopover(host)
+            combo = popover._cloud_resize_notifier.combo
+            size = RESOLUTIONS[combo.currentIndex()]
+            manager.capture_method = SimpleNamespace(page=page, _size=size, _ef_viewport_unknown_page=page)
+            combo.activated.emit(combo.currentIndex())
+            manager.handler.post.assert_called_once()
+            manager.handler.post.call_args.args[0]()
+            self.app.processEvents()
+            resize.assert_called_once_with(manager, size, expected_page=page)
+
+    def test_cloud_resize_failure_restores_applied_size_after_save_failure(self):
+        from src.cloud.resolution import RESOLUTIONS
+        from src.config import config
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        manager = MagicMock()
+        manager.get_preferred_device.return_value = {"device": "browser"}
+        page = SimpleNamespace(is_closed=lambda: False)
+        manager.capture_method = SimpleNamespace(page=page, _size=RESOLUTIONS[0])
+        og.device_manager = manager
+
+        def apply(saved, size, browser_config, device_manager):
+            browser_config["resolution"] = size
+            return OSError("disk full")
+
+        with (
+            patch.dict(config["browser"], resolution=RESOLUTIONS[0]),
+            patch.object(ConnectionPopover, "_refresh_device_state"),
+            patch("src.patches.cloud_resolution_patch.cloud_browser_open", return_value=True),
+            patch(
+                "src.patches.cloud_resolution_patch.resize_cloud_browser", side_effect=[True, RuntimeError("resize")]
+            ),
+            patch("src.patches.cloud_resolution_patch.apply_cloud_resolution", side_effect=apply),
+            patch("PySide6.QtWidgets.QMessageBox.warning"),
+        ):
+            popover = ConnectionPopover(host)
+            combo = popover._cloud_resize_notifier.combo
+            combo.setCurrentIndex(1)
+            combo.activated.emit(1)
+            manager.capture_method._size = RESOLUTIONS[1]
+            manager.handler.post.call_args.args[0]()
+            self.app.processEvents()
+            self.assertEqual(combo.currentIndex(), 1)
+
+            combo.setCurrentIndex(2)
+            combo.activated.emit(2)
+            manager.handler.post.call_args.args[0]()
+            self.app.processEvents()
+            self.assertEqual(combo.currentIndex(), 1)
+            recreated = ConnectionPopover(host)
+            self.assertEqual(recreated._cloud_resize_notifier.combo.currentIndex(), 1)
+
+    def test_cloud_resolution_save_failure_keeps_size_and_retries_without_resize(self):
+        from src.cloud.resolution import RESOLUTIONS
+
+        host = QWidget()
+        self.addCleanup(host.deleteLater)
+        popover = ConnectionPopover(host)
+        combo = popover._cloud_resize_notifier.combo
+        target = (combo.currentIndex() + 1) % len(RESOLUTIONS)
+        manager = MagicMock()
+        manager.get_preferred_device.return_value = {"device": "browser"}
+        page = SimpleNamespace(is_closed=lambda: False)
+        manager.capture_method = SimpleNamespace(page=page, _size=RESOLUTIONS[combo.currentIndex()])
+        og.device_manager = manager
+        save_results = iter((OSError("disk"), None))
+        with (
+            patch.object(popover, "_refresh_device_state"),
+            patch("src.patches.cloud_resolution_patch.cloud_browser_open", return_value=True),
+            patch("src.patches.cloud_resolution_patch.resize_cloud_browser", return_value=True) as resize,
+            patch(
+                "src.patches.cloud_resolution_patch.apply_cloud_resolution",
+                side_effect=lambda *args: next(save_results),
+            ) as save,
+            patch("PySide6.QtWidgets.QMessageBox.warning") as warning,
+        ):
+            combo.setCurrentIndex(target)
+            combo.activated.emit(target)
+            worker = threading.Thread(target=manager.handler.post.call_args.args[0])
+            worker.start()
+            worker.join()
+            manager.capture_method._size = RESOLUTIONS[target]
+            self.app.processEvents()
+            self.assertEqual(combo.currentIndex(), target)
+            warning.assert_called_once()
+            combo.activated.emit(target)
+            self.assertEqual(save.call_count, 2)
+            resize.assert_called_once()
+            warning.assert_called_once()
+
     def test_log_export_keeps_gui_responsive_and_rejects_overlapping_jobs(self):
         from ok.ui.qt.kit.buttons import Button
 
@@ -1454,6 +1604,43 @@ class TestOkScript3SkinAdaptation(unittest.TestCase):
         b_max.setMaximumSize(QSize(h, h))
         b_max.setText("Run")
         self.assertEqual(b_max.maximumWidth(), h)
+
+    def test_task_card_recovers_after_pending_is_silently_cleared(self):
+        from ok.ui.qt.tasks.TaskCard import TaskCard
+
+        controller = MagicMock()
+        with patch.object(og, "app", SimpleNamespace(start_controller=controller, tr=str)):
+            controller.is_task_pending.return_value = True
+            card = TaskCard(_SampleCombatTask(), True)
+            self.addCleanup(card.deleteLater)
+            self.assertTrue(card.start_button.isHidden())
+            self.assertFalse(card.stop_button.isHidden())
+
+            controller.is_task_pending.return_value = False
+            card._on_task_changed(_SampleTriggerTask())
+            self.assertFalse(card.start_button.isHidden())
+            self.assertTrue(card.stop_button.isHidden())
+
+    def test_task_card_refreshes_only_affected_controls(self):
+        from ok.ui.qt.tasks.TaskCard import TaskCard
+
+        task = _SampleCombatTask()
+        other = _SampleTriggerTask()
+        card = TaskCard(task, True)
+        self.addCleanup(card.deleteLater)
+        with patch.object(card, "update_buttons", wraps=card.update_buttons) as refresh:
+            card._on_task_changed(other)
+            refresh.assert_not_called()
+            task._enabled = True
+            with patch.object(card, "update_content") as update:
+                card._on_task_changed(other)
+                update.assert_called_once()
+            refresh.assert_not_called()
+            task.running = True
+            card._on_task_changed(task)
+            self.assertTrue(card.start_button.isHidden())
+            self.assertFalse(card.pause_button.isHidden())
+            self.assertEqual(card.button_layout.count(), len(card.all_buttons))
 
     def test_deferred_config_card_touch_scroll_filter_and_window_min_bounds(self):
         import ok.ui.qt.tasks.ConfigItemFactory as item_factory

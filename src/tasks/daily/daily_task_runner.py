@@ -5,6 +5,8 @@ from collections.abc import Callable, Iterable, Mapping
 
 from ok import TaskDisabledException
 
+from src.cloud.device import browser_selected, close_cloud_browser
+
 TaskItem = tuple[str, Callable[[], object]]
 # 可选的第三元素：开关谓词。提供时替代默认的 config.get(key) 判断（例如多开关 OR 逻辑）。
 TaskItemWithSwitch = tuple[str, Callable[[], object], Callable[[], bool]]
@@ -81,6 +83,12 @@ class DailyTaskRunner:
 
     def get_current_task_name(self) -> str:
         return str(self.current_task_key or self.final_summary.get("current_task", "") or "")
+
+    def _exception_reason(self, error: Exception) -> str:
+        message = str(error).strip()
+        if isinstance(error, TaskDisabledException):
+            return message or self.task.tr("任务已停止")
+        return self.task.tr("异常: {err}").format(err=message or type(error).__name__)
 
     def set_task_failure(self, message: str, task_name: str | None = None, screenshot_taken: bool = False):
         """手动标记当前任务失败消息。
@@ -175,6 +183,9 @@ class DailyTaskRunner:
 
         self.current_task_key = key
         self.failure_screenshot_tasks.discard(key)
+        # 实际重跑时才清除旧原因，跳过任务时保留上次失败详情。
+        account_id = self._current_account_info()["account_id"]
+        self.failure_details.get(account_id, {}).pop(key, None)
         self.final_summary["current_task"] = key
         self.task.log_info(self.task.tr("开始任务: {key}").format(key=self.task.tr(key)))
         self.task.ensure_main()
@@ -191,9 +202,7 @@ class DailyTaskRunner:
 
         self.task_status["success"].append(key)
         # 任务成功，移除对应失败记录
-        account_id = self._current_account_info().get("account_id", "")
-        if account_id in self.failure_details:
-            self.failure_details[account_id].pop(key, None)
+        self.failure_details.get(account_id, {}).pop(key, None)
         self.current_task_key = None
         self.final_summary["current_task"] = ""
         return True
@@ -242,11 +251,12 @@ class DailyTaskRunner:
                     try:
                         success = self.execute_task(key, func, predicate)
                     except Exception as e:
-                        if not self._has_managed_fatal_policy(key, fatal_predicate):
-                            raise
                         if key not in self.task_status["failed"]:
                             self.task_status["failed"].append(key)
-                        self.set_task_failure(self.task.tr("异常: {err}").format(err=e), task_name=key)
+                        if not self._has_managed_fatal_policy(key, fatal_predicate):
+                            self.current_task_key = key
+                            raise
+                        self.set_task_failure(self._exception_reason(e), task_name=key)
                         if key not in self.failure_screenshot_tasks:
                             with contextlib.suppress(Exception):
                                 self.task.screenshot(f"DailyTask_FatalTask_{key}")
@@ -308,17 +318,21 @@ class DailyTaskRunner:
 
             if self.task.config.get("仅退出游戏", False):
                 self.final_summary["status"] = "完成后退出"
-                self.task.kill_game()
+                if browser_selected(getattr(self.task, "executor", None)):
+                    close_cloud_browser(self.task.executor.device_manager)
+                else:
+                    self.task.kill_game()
                 raise Exception("任务完成，仅退出游戏, 终止其他过程")
         except Exception as e:
             self.handle_exception(e)
 
     def handle_exception(self, e: Exception):
         self.final_summary["status"] = "异常结束"
-        self.final_summary["exception"] = str(e)
+        reason = self._exception_reason(e)
+        self.final_summary["exception"] = str(e).strip() or reason
         self.final_summary["current_task"] = self.current_task_key or self.final_summary.get("current_task", "")
         if self.current_task_key:
-            self.set_task_failure(self.task.tr("异常: {err}").format(err=e), task_name=self.current_task_key)
+            self.set_task_failure(reason, task_name=self.current_task_key)
         if self._current_round_index is not None:
             already_captured = any(
                 round_item.get("round") == self._current_round_index
@@ -326,11 +340,14 @@ class DailyTaskRunner:
                 for round_item in self.final_summary.get("per_round", [])
             )
             if not already_captured:
+                self.task_status["skipped"].extend(self.task_status["all"])
+                self.task_status["all"].clear()
                 self._append_round_summary(self._current_round_index, self._current_repeat_total)
 
         self._sync_task_status_info()
         if self.current_task_key:
-            current_message = self.failure_details.get(self.current_task_key, "")
+            account_id = self._current_account_info()["account_id"]
+            current_message = self.failure_details.get(account_id, {}).get(self.current_task_key, "")
             if current_message:
                 self.task.info_set(
                     "当前失败的任务",

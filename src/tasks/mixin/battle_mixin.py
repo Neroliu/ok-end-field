@@ -1333,6 +1333,10 @@ class BattleMixin(BaseEfTask):
 
         if prefix == "skill":
             max_width = round(max_width * 1.25)
+        elif prefix == "ult":
+            # Allow one pixel per side for rounding when scaling the HUD.
+            max_width += 2
+            max_height += 2
 
         boxes = []
         for initial_box in sorted(initial_boxes, key=lambda box: box.x):
@@ -1583,6 +1587,13 @@ class BattleMixin(BaseEfTask):
         - 再检测第 1 格，命中后只读取第 2 格部分填充；
         - 三格都不完整时，只读取第 1 格部分填充（最坏 3+1 次检测）。
         """
+
+        from src.cloud.device import browser_selected
+
+        if browser_selected(getattr(self, "_executor", None)):
+            from src.cloud.vision import skill_bar_progress
+
+            return skill_bar_progress(self)
 
         x1, y1, x2, y2 = SKILL_BAR_AREA_4K
         skill_area_box = self.box_of_screen_scaled(3840, 2160, x1, y1, x2, y2)

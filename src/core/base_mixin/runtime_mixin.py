@@ -1,18 +1,23 @@
 import gc
 import threading
 import time
+from contextlib import nullcontext
 from enum import Enum
 
 import cv2
 import numpy as np
 from ok import Box
+from ok.core.events import communicate
 from ok.util.color import calculate_color_percentage
 
+from src.cloud import input as cloud_input
+from src.cloud.device import browser_selected
 from src.config import config as app_config
 from src.core.global_config_store import KEY_CONFIG_NAME, get_global_config
 from src.data.FeatureList import FeatureList as fL
 from src.image.frame_processes import isolate_by_hsv_ranges
 from src.image.hsv_config import HSVRange as hR
+from src.interaction.EfInteraction import hold_native_ctrl, scroll_native_at_cursor
 from src.interaction.Key import move_keys as send_move_keys
 from src.interaction.KeyConfig import KeyConfigManager
 from src.interaction.Mouse import (
@@ -58,6 +63,17 @@ class RuntimeMixin:
         )
 
     def smooth_drag(self, start, end, duration=0.12):
+        from src.cloud.input import browser_move_path
+
+        if browser_selected(self.executor):
+            browser_move_path(
+                self.executor.interaction,
+                self.normalize_pos(start),
+                self.normalize_pos(end),
+                duration,
+                check_enabled=self.executor.check_enabled,
+            )
+            return
         smooth_drag(
             self.get_game_hwnd(),
             self.normalize_pos(start),
@@ -254,11 +270,18 @@ class RuntimeMixin:
                 return True
         return False
 
+    def _check_left_click_danger(self):
+        self.sleep(0.1)
+        if self.find_danger():
+            self.log_info("dangerous")
+            self.kill_game()
+            raise Exception("dangerous")
+
     def click(
         self,
         x=-1,
         y=-1,
-        move_back=False,
+        move_back=None,
         name=None,
         interval=-1,
         move=True,
@@ -267,6 +290,7 @@ class RuntimeMixin:
         key="left",
         hcenter=False,
         vcenter=False,
+        _input_target=None,
     ):
         """
         仅在左键点击前检查危险态的点击封装。
@@ -274,7 +298,7 @@ class RuntimeMixin:
         Args:
             x: 点击位置 X 或目标框。
             y: 点击位置 Y。
-            move_back: 点击后是否恢复窗口前台。
+            move_back: 点击后是否归还鼠标，默认在浏览器设备上启用。
             name: 目标名称。
             interval: 点击间隔。
             move: 是否先移动鼠标。
@@ -290,24 +314,81 @@ class RuntimeMixin:
         Raises:
             Exception: 检测到危险状态时抛出。
         """
+        if _input_target is not None:
+            if isinstance(x, Box):
+                name = x.name
+                x, y = x.relative_with_variance(0.5, 0.5)
+            self._check_left_click_danger()
+            _input_target.check()
+            communicate.emit_draw_box("left_click", [Box(max(0, x - 10), max(0, y - 10), 20, 20,
+                                                         name="click", confidence=-1)], "green")
+            if _input_target.page is not None:
+                with cloud_input.browser_mouse_return(_input_target.interaction):
+                    cloud_input.browser_click_bound(_input_target, x, y, down_time)
+            else:
+                _input_target.check()
+                _input_target.interaction.click(x, y, move_back=False, name=name, move=move,
+                                                down_time=down_time, key="left")
+            self.executor.reset_scene()
+            return True
+        if isinstance(x, (Box, list)) and browser_selected(getattr(self, "_executor", None)):
+            return self.click_box(x, move_back=move_back, move=move, down_time=down_time, after_sleep=after_sleep)
+        if move_back is None:
+            move_back = browser_selected(getattr(self, "_executor", None))
+        if browser_selected(getattr(self, "_executor", None)) and (0 < x < 1 or 0 < y < 1):
+            # Let click_relative convert coordinates and call back into the pixel click.
+            return super().click(
+                x,
+                y,
+                move_back=move_back,
+                name=name,
+                interval=interval,
+                move=move,
+                down_time=down_time,
+                after_sleep=after_sleep,
+                key=key,
+                hcenter=hcenter,
+                vcenter=vcenter,
+            )
         if key == "left":
-            self.sleep(0.1)
-            if self.find_danger():
-                self.log_info("dangerous")
-                self.kill_game()
-                raise Exception("dangerous")
-        return super().click(
-            x,
-            y,
-            move_back=move_back,
-            name=name,
-            interval=interval,
-            move=move,
-            down_time=down_time,
-            after_sleep=after_sleep,
-            key=key,
-            hcenter=hcenter,
-            vcenter=vcenter,
+            self._check_left_click_danger()
+        mouse_return = nullcontext()
+        return_before_sleep = False
+        if move_back and browser_selected(getattr(self, "_executor", None)):
+            mouse_return = cloud_input.browser_mouse_return(self.executor.interaction)
+            move_back = False
+            return_before_sleep = True
+        with mouse_return:
+            result = super().click(
+                x,
+                y,
+                move_back=move_back,
+                name=name,
+                interval=interval,
+                move=move,
+                down_time=down_time,
+                after_sleep=0 if return_before_sleep else after_sleep,
+                key=key,
+                hcenter=hcenter,
+                vcenter=vcenter,
+            )
+        if return_before_sleep and result and after_sleep > 0:
+            self.sleep(after_sleep)
+        return result
+
+    def click_box(
+        self,
+        box=None,
+        relative_x=0.5,
+        relative_y=0.5,
+        raise_if_not_found=False,
+        move_back=None,
+        move=True,
+        down_time=0.01,
+        after_sleep=1,
+    ):
+        return super().click_box(
+            box, relative_x, relative_y, raise_if_not_found, move_back, move, down_time, after_sleep
         )
 
     def find_feature(
@@ -475,6 +556,16 @@ class RuntimeMixin:
             target_height,
         )
 
+    def scroll_at_cursor(self, delta: int) -> None:
+        """Scroll at the current cursor using resolution-scaled Windows wheel units."""
+        target = cloud_input.InputTarget.bind(self.executor)
+        target.check()
+        if target.page is not None:
+            cloud_input.browser_scroll_at_cursor(target, delta)
+            self.executor.reset_scene()
+        else:
+            scroll_native_at_cursor(delta)
+
     def scroll(self, x: int, y: int, count: int) -> None:
         """按屏幕绝对像素坐标滚轮。
 
@@ -489,6 +580,8 @@ class RuntimeMixin:
         - 地图 UI：已确定地图中心/图标附近的像素坐标时，精确缩放或平移视角。
         - 列表 UI：已通过 OCR/特征拿到某一行条目的绝对坐标时，在该条目处滚动翻页。
         """
+        if browser_selected(self.executor):
+            return super().scroll(x, y, count)
         run_at_window_pos(self.get_game_hwnd(), super().scroll, x, y, 0.5, x, y, count)
 
     def scroll_relative(self, x: float, y: float, count: int) -> None:
@@ -505,6 +598,8 @@ class RuntimeMixin:
         - 地图 UI：用 (0.5, 0.5) 等比例坐标在地图中心连续缩放，适配不同分辨率。
         - 列表 UI：在固定相对区域（如左侧列表 0.1/0.5）滚动查找条目，避免硬编码像素。
         """
+        if browser_selected(self.executor):
+            return super().scroll_relative(x, y, count)
         run_at_window_pos(
             self.get_game_hwnd(), super().scroll_relative, int(x * self.width), int(y * self.height), 0.5, x, y, count
         )
@@ -1170,13 +1265,29 @@ class RuntimeMixin:
         Returns:
             bool: 请求激活时窗口是否成功成为前台窗口；未请求激活时返回 True。
         """
+        if browser_selected(self.executor):
+            if only_activate or not (dx or dy):
+                return True
+            from src.cloud.input import send_browser_mouse_delta
+
+            return send_browser_mouse_delta(self.executor.interaction, dx, dy, delay, steps)
         return send_mouse_delta(self.get_game_hwnd(), dx, dy, activate, only_activate, delay, steps)
+
+    def click_with_ctrl(self, box: Box) -> None:
+        target = cloud_input.InputTarget.bind(self.executor)
+        ctrl = cloud_input.held_key(self, "ctrl", target=target) if target.page is not None else hold_native_ctrl()
+        with ctrl:
+            self.sleep(0.03)
+            target.check()
+            self.click(box, down_time=0.03, after_sleep=0, key="left", _input_target=target)
+            self.sleep(0.03)
+        self.sleep(0.15)
 
     def click_with_alt(
         self,
         x: int | float | Box | list[Box] = -1,
         y: int | float = -1,
-        move_back: bool = False,
+        move_back: bool | None = None,
         name: str | None = None,
         interval: int = -1,
         move: bool = True,
@@ -1184,20 +1295,40 @@ class RuntimeMixin:
         after_sleep: float = 0,
         key: str = "left",
     ):
-        self.send_key_down("alt")
-        self.sleep(0.5)
-        self.click(
-            x=x,
-            y=y,
-            move_back=move_back,
-            name=name,
-            interval=interval,
-            move=move,
-            down_time=down_time,
-            after_sleep=after_sleep,
-            key=key,
-        )
-        self.send_key_up("alt")
+        if not browser_selected(self.executor):
+            self.send_key_down("alt")
+            self.sleep(0.5)
+            self.click(
+                x=x,
+                y=y,
+                move_back=False if move_back is None else move_back,
+                name=name,
+                interval=interval,
+                move=move,
+                down_time=down_time,
+                after_sleep=after_sleep,
+                key=key,
+            )
+            self.send_key_up("alt")
+            return
+
+        from src.cloud.input import held_key
+
+        with held_key(self, "alt"):
+            self.sleep(0.5)
+            self.click(
+                x=x,
+                y=y,
+                move_back=move_back,
+                name=name,
+                interval=interval,
+                move=move,
+                down_time=down_time,
+                after_sleep=0,
+                key=key,
+            )
+        if after_sleep > 0:
+            self.sleep(after_sleep)
 
     def wait_click_feature(
         self,
