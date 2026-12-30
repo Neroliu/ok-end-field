@@ -60,6 +60,33 @@ _UNLOCK_MODAL_TITLE_RE = re.compile(r"(已解锁|装备制造模板)")
 _UNLOCK_MODAL_CONFIRM_RE = re.compile(r"^确认$")
 _UNLOCK_MODAL_CONFIRM_CENTER_REL = (0.50, 0.648)
 
+# Promotional / anniversary / updated monthly-card login overlay (e.g. "周年庆典月卡"
+# showing "点击领取今日周年庆典月卡奖励" in the lower-center band) that does not match
+# upstream's legacy fL.monthly_card/monthly_card2 templates or "点击空白处继续" OCR,
+# and ignores ESC during ensure_main().
+_MONTHLY_CARD_CLAIM_PROMPT_RE = re.compile(
+    r"(点击领取.{0,12}月卡|点击领取今日.{0,12}奖励|点击.{0,6}领取.{0,8}月卡)",
+    re.IGNORECASE,
+)
+_MONTHLY_CARD_CLICK_CENTER_REL = (0.50, 0.50)
+
+
+def _detect_monthly_card_claim_modal(task: Any) -> Any:
+    """Detect blocking monthly-card claim modal (e.g. '点击领取今日周年庆典月卡奖励') via lower-center OCR."""
+    try:
+        roi = task.box_of_screen(0.20, 0.65, 0.85, 0.92)
+        boxes = task.ocr(box=roi)
+        if not boxes:
+            return None
+        for b in boxes:
+            text = str(getattr(b, "name", "") or "").strip()
+            if _MONTHLY_CARD_CLAIM_PROMPT_RE.search(text):
+                return b
+        return None
+    except Exception as exc:
+        logger.debug("Monthly card claim modal OCR check failed: %s", exc)
+        return None
+
 
 def _detect_unlock_confirm_modal(task: Any) -> Any:
     """Detect blocking unlock banner ('已解锁...' + '确认') via center OCR; returns confirm box or None."""
@@ -1428,6 +1455,7 @@ def install_hooks(
                 if res:
                     setattr(self_task, "_headless_reward_modal_first_seen", 0.0)
                     setattr(self_task, "_headless_battle_result_first_seen", 0.0)
+                    setattr(self_task, "_headless_monthly_card_attempts", 0)
                 return res
 
             cap = _get_active_capture()
@@ -1510,6 +1538,30 @@ def install_hooks(
                             self_task._next_main_recovery_time = self_task.active_time() + once_sleep
                         except Exception:
                             pass
+                    else:
+                        monthly_prompt = _detect_monthly_card_claim_modal(self_task)
+                        if monthly_prompt is not None:
+                            attempts = int(getattr(self_task, "_headless_monthly_card_attempts", 0) or 0)
+                            setattr(self_task, "_headless_monthly_card_attempts", attempts + 1)
+                            logger.info(
+                                "Headless is_main fallback: detected blocking monthly-card claim modal (%r, attempt=%d), "
+                                "clicking to claim and parking cursor away.",
+                                getattr(monthly_prompt, "name", ""),
+                                attempts + 1,
+                            )
+                            if attempts % 2 == 0:
+                                self_task.click_relative(*_MONTHLY_CARD_CLICK_CENTER_REL, after_sleep=0)
+                            else:
+                                self_task.click(monthly_prompt, after_sleep=0)
+                            self_task.sleep(_REWARD_MODAL_CLICK_RELEASE_SEC)
+                            _park_cursor_away(self_task)
+                            self_task.sleep(0.6)
+                            setattr(self_task, "_headless_battle_result_first_seen", 0.0)
+                            try:
+                                once_sleep = float(getattr(self_task, "once_sleep_time", 2.0) or 2.0)
+                                self_task._next_main_recovery_time = self_task.active_time() + once_sleep
+                            except Exception:
+                                pass
 
             return res
 

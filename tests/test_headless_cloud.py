@@ -6104,6 +6104,102 @@ def test_p1_war_echo_stage_page_and_challenge_button_ocr_fallback(monkeypatch):
         assert ActivityBattleTask._click_challenge_button is orig_click_btn
 
 
+def test_p0_is_main_anniversary_monthly_card_claim_guard(monkeypatch):
+    """Hook #14 dismisses the anniversary/updated monthly-card overlay ('点击领取今日周年庆典月卡奖励')
+    when stuck in is_main(esc=True) >= 2s, alternating center click and prompt click safely."""
+    import importlib.util
+    import json
+    import sys
+    import numpy as np
+    if importlib.util.find_spec("json5") is None and "json5" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "json5", json)
+    from ok.feature.Box import Box
+    import plugins.headless_cloud.hooks as hooks_mod
+    from src.core.base_mixin.game_flow_mixin import GameFlowMixin
+
+    orig_is_main = GameFlowMixin.is_main
+    orig_monotonic = hooks_mod.time.monotonic
+    fake_clock = {"t": 1000.0}
+    hooks_mod.time.monotonic = lambda: fake_clock["t"]  # type: ignore[assignment]
+
+    GameFlowMixin.is_main = lambda self_task, esc=False: False  # type: ignore[method-assign]
+    fake_cap = type("C", (), {"connected": lambda self: True})()
+
+    try:
+        installed = install_hooks(capture_getter=lambda: fake_cap)
+        assert installed["is_main_hovered_reward_modal_guard"] is True
+
+        prompt_box = Box(812, 778, 296, 36, name="点击领取今日周年庆典月卡奖励")
+
+        class _FakeMonthlyCardTask(GameFlowMixin):
+            width = 1920
+            height = 1080
+            once_sleep_time = 2.0
+
+            def __init__(self):
+                self._frame = np.full((1080, 1920, 3), 25, dtype=np.uint8)
+                self.rel_clicks = []
+                self.box_clicks = []
+                self.moves = []
+
+            @property
+            def frame(self):
+                return self._frame
+
+            def active_time(self):
+                return fake_clock["t"]
+
+            def box_of_screen(self, x1, y1, x2, y2):
+                return Box(
+                    int(x1 * self.width),
+                    int(y1 * self.height),
+                    int((x2 - x1) * self.width),
+                    int((y2 - y1) * self.height),
+                )
+
+            def ocr(self, box=None, **kwargs):
+                # Lower-center monthly-card ROI (0.20, 0.65, 0.85, 0.92)
+                if box is not None and box.x <= 400 and box.y >= 680:
+                    return [Box(1340, 660, 180, 34, name="已领取次数:1"), prompt_box]
+                return []
+
+            def click_relative(self, x, y, after_sleep=0, **kwargs):
+                self.rel_clicks.append((round(x, 2), round(y, 2)))
+
+            def click(self, target, after_sleep=0, **kwargs):
+                self.box_clicks.append(target)
+
+            def sleep(self, sec):
+                pass
+
+            def move_relative(self, x, y):
+                self.moves.append((round(x, 2), round(y, 2)))
+
+        mc = _FakeMonthlyCardTask()
+        # First sight sets persistence timer without clicking yet
+        assert mc.is_main(esc=True) is False
+        assert mc.rel_clicks == [] and mc.box_clicks == []
+
+        # Attempt 1 (>=2s stuck): clicks screen center (0.50, 0.50) and parks cursor away
+        fake_clock["t"] += 2.2
+        assert mc.is_main(esc=True) is False
+        assert mc.rel_clicks == [(0.5, 0.5)]
+        assert mc.box_clicks == []
+        assert mc.moves == [(0.02, 0.5)]
+
+        # Attempt 2 (if overlay still persists after cooldown): clicks prompt box directly
+        fake_clock["t"] += 3.2
+        assert mc.is_main(esc=True) is False  # re-arms first_seen
+        fake_clock["t"] += 2.2
+        assert mc.is_main(esc=True) is False
+        assert mc.box_clicks == [prompt_box]
+        assert mc.moves == [(0.02, 0.5), (0.02, 0.5)]
+    finally:
+        hooks_mod.time.monotonic = orig_monotonic  # type: ignore[assignment]
+        uninstall_hooks()
+        GameFlowMixin.is_main = orig_is_main  # type: ignore[method-assign]
+
+
 
 
 
