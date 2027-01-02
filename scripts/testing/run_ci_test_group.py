@@ -20,6 +20,7 @@ TEST_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
             "TestAccountKeyConfig.py",
             "TestAccountOverrideMixin.py",
             "TestAccountScopeStore.py",
+            "TestMapContentLoginDialog.py",
             "TestLoginMixin.py",
         ),
     ),
@@ -42,6 +43,7 @@ TEST_GROUPS: dict[str, tuple[str, tuple[str, ...]]] = {
         "Daily task flow",
         (
             "TestCreditQuickVisit.py",
+            "TestCreditShopTask.py",
             "TestMainRecoveryFreshness.py",
             "TestDailyBattleToEnd.py",
             "TestGatherInitialLearning.py",
